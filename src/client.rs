@@ -341,6 +341,54 @@ impl YtMusic {
         Ok(value)
     }
 
+    /// Sends a signed-in GET to `url` as the YouTube Music web player, for a tracking ping whose
+    /// answer carries nothing to read. Fails for a guest and on any status but success.
+    pub(crate) async fn ping(&self, url: &str) -> Result<()> {
+        let authed = self
+            .authed
+            .as_ref()
+            .context("the session is not signed in")?;
+        let response = self
+            .as_music_page(authed, authed.http.get(url))?
+            .send()
+            .await
+            .context("cannot reach the tracking url")?;
+        let status = response.status();
+        if response.headers().contains_key(SET_COOKIE) {
+            authed.save();
+        }
+        if !status.is_success() {
+            bail!("the tracking url answered {status}");
+        }
+        Ok(())
+    }
+
+    /// Signs `request` with the account's cookies and the headers the YouTube Music page sends
+    /// with them. Fails when the cookies carry no SAPISID to sign with.
+    fn as_music_page(
+        &self,
+        authed: &Authed,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder> {
+        let origin = "https://music.youtube.com";
+        let authorization = authed
+            .authorization(origin)
+            .context("cookies have no SAPISID")?;
+        let mut request = request
+            .header("Origin", origin)
+            .header("X-Origin", origin)
+            .header("Referer", MUSIC_URL)
+            .header("User-Agent", Client::Music.user_agent())
+            .header("X-Youtube-Client-Name", Client::Music.id().to_string())
+            .header("X-Youtube-Client-Version", Client::Music.version())
+            .header("Authorization", authorization)
+            .header("X-Goog-AuthUser", self.authuser.to_string());
+        if let Some(page) = &self.page_id {
+            request = request.header("X-Goog-PageId", page);
+        }
+        Ok(request)
+    }
+
     /// Uploads `image` as a playlist thumbnail through Google's resumable upload protocol and
     /// answers the encrypted blob id `edit_playlist` attaches. Only a signed-in client can.
     pub(crate) async fn upload_playlist_image(&self, image: Vec<u8>) -> Result<String> {
@@ -348,25 +396,7 @@ impl YtMusic {
             .authed
             .as_ref()
             .context("uploading a thumbnail needs a signed-in account")?;
-        let origin = "https://music.youtube.com";
-        let signed = |request: reqwest::RequestBuilder| -> Result<reqwest::RequestBuilder> {
-            let authorization = authed
-                .authorization(origin)
-                .context("cookies have no SAPISID")?;
-            let mut request = request
-                .header("Origin", origin)
-                .header("X-Origin", origin)
-                .header("Referer", MUSIC_URL)
-                .header("User-Agent", Client::Music.user_agent())
-                .header("X-Youtube-Client-Name", Client::Music.id().to_string())
-                .header("X-Youtube-Client-Version", Client::Music.version())
-                .header("Authorization", authorization)
-                .header("X-Goog-AuthUser", self.authuser.to_string());
-            if let Some(page) = &self.page_id {
-                request = request.header("X-Goog-PageId", page);
-            }
-            Ok(request)
-        };
+        let signed = |request| self.as_music_page(authed, request);
 
         let started = signed(authed.http.post(THUMBNAIL_UPLOAD))?
             .header(
