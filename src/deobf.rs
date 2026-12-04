@@ -11,6 +11,10 @@ const ASTRING: &str = include_str!("../assets/js/astring.js");
 const SOLVER: &str = include_str!("../assets/js/solver.js");
 
 const IFRAME_URL: &str = "https://www.youtube.com/iframe_api";
+/// The build of the player script the solver reads, as a path under `/s/player/{id}/`. yt-dlp
+/// reads the TV build, since the n function of the desktop one stopped solving outside a
+/// browser in November 2026.
+const VARIANT: &str = "tv-player-ias.vflset/tv-player-ias.js";
 const JS_STACK: usize = 16 * 1024 * 1024;
 const OS_STACK: usize = 64 * 1024 * 1024;
 const MEMORY: usize = 512 * 1024 * 1024;
@@ -50,11 +54,13 @@ impl std::fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
+/// What tells a cached solver apart: a short hash of the JavaScript that built it and of the
+/// player build it read. A cache written under another bundle is read as empty.
 fn bundle() -> &'static str {
     static BUNDLE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         use sha1::{Digest as _, Sha1};
         let mut hasher = Sha1::new();
-        for source in [PRELUDE, MERIYAH, ASTRING, SOLVER] {
+        for source in [PRELUDE, MERIYAH, ASTRING, SOLVER, VARIANT] {
             hasher.update(source);
         }
         hasher.finalize()[..4]
@@ -385,7 +391,7 @@ pub async fn fetch(
 
 /// Downloads the script of the player named `id` and reads its signature timestamp.
 async fn download(http: &reqwest::Client, id: String) -> Result<Script> {
-    let url = format!("https://www.youtube.com/s/player/{id}/player_ias.vflset/en_US/base.js");
+    let url = format!("https://www.youtube.com/s/player/{id}/{VARIANT}");
     let response = http
         .get(&url)
         .send()

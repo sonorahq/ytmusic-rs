@@ -27,6 +27,25 @@ impl std::error::Error for SignInRequired {}
 /// The streams only a Premium account is offered: 256 kbps AAC and Opus.
 const PREMIUM: [u32; 2] = [141, 774];
 
+/// The clients asked as a guest before the signed-in one, in order. None of them needs a
+/// proof-of-origin token. yt-dlp asks the Samsung TV app before visionOS, but its streams open
+/// only once the ads before the video have run, so the two clients that start at once go
+/// first. The embedded player is the last try for a video made for kids, as in yt-dlp.
+const TOKENLESS: [Client; 4] = [
+    Client::VisionOs,
+    Client::IosProducer,
+    Client::TvSamsung,
+    Client::Embedded,
+];
+
+/// Where a visionOS stream the host stopped serving asks for a fresh url of the same file,
+/// before the signed-in client and its minted token.
+const STAND_INS: [Client; 2] = [Client::IosProducer, Client::TvSamsung];
+
+/// The longest a client's stream may make a track wait for the ads before the video. A longer
+/// break goes to the next client instead.
+const AD_LIMIT: Duration = Duration::from_secs(8);
+
 /// What an embed page hands its player: the host flags and the visitor they were issued to.
 struct EmbedPage {
     flags: String,
@@ -92,19 +111,17 @@ impl YtMusic {
 
     /// The stream to play `video_id` from.
     ///
-    /// The guest client is asked first because its urls need no deciphering, then the embedded
-    /// player, which YouTube serves without a proof-of-origin token. Each url is checked before a
-    /// track commits to it: a player response can name a stream the host then refuses, which is
-    /// what an address YouTube has flagged looks like. The signed-in client comes last, since its
-    /// url needs a minted token and minting opens a browser page.
+    /// The [`TOKENLESS`] clients are asked first, in order. Each url is checked before a track
+    /// commits to it: a player response can name a stream the host then refuses, which is what
+    /// an address YouTube has flagged looks like. The signed-in client comes last, since its url
+    /// needs a minted token and minting opens a browser page.
     pub async fn best_audio(&self, video_id: &str) -> Result<AudioFormat> {
         let mut refusals = Vec::new();
         let mut blocked = false;
-        for client in [Client::VisionOs, Client::Embedded] {
-            let found = match client {
-                Client::VisionOs => self.guest_audio(video_id, None).await,
-                _ => self.embedded_audio(video_id, Choice::Within(None)).await,
-            };
+        for client in TOKENLESS {
+            let found = self
+                .tokenless_audio(video_id, client, Choice::Within(None))
+                .await;
             match found {
                 Ok(format) => match self.serves(&format).await {
                     true => return Ok(format),
@@ -143,9 +160,8 @@ impl YtMusic {
     /// per second. A track whose every stream is above the ceiling plays its lowest one.
     ///
     /// `None` takes the best there is. For a signed-in session that first asks the signed-in
-    /// client for a Premium stream, the 256 kbps one only it offers. Then come the guest client
-    /// and the embedded player, which need no proof-of-origin token, and the signed-in client
-    /// with a minted token last.
+    /// client for a Premium stream, the 256 kbps one only it offers. Then come the
+    /// [`TOKENLESS`] clients, and the signed-in client with a minted token last.
     pub async fn open_audio_within(
         self: &Arc<Self>,
         video_id: &str,
@@ -161,11 +177,10 @@ impl YtMusic {
         }
         let mut refusals = Vec::new();
         let mut blocked = false;
-        for client in [Client::VisionOs, Client::Embedded] {
-            let found = match client {
-                Client::VisionOs => self.guest_audio(video_id, ceiling).await,
-                _ => self.embedded_audio(video_id, Choice::Within(ceiling)).await,
-            };
+        for client in TOKENLESS {
+            let found = self
+                .tokenless_audio(video_id, client, Choice::Within(ceiling))
+                .await;
             let opened = match found {
                 Ok(format) => self.open_format(video_id, format, client).await,
                 Err(error) => Err(error),
@@ -198,6 +213,40 @@ impl YtMusic {
         self.open_format(video_id, format, Client::Music).await
     }
 
+    /// The stream `client` hands out for `video_id`, already arriving, with no fallback to any
+    /// other client at the start. It is for probing one client, and a stream the host stops
+    /// partway through renews as it would in playback.
+    pub async fn open_audio_via(
+        self: &Arc<Self>,
+        video_id: &str,
+        client: Client,
+    ) -> Result<(AudioFormat, AudioStream)> {
+        let format = match client {
+            Client::Music => self.signed_audio(video_id, Choice::Within(None)).await?,
+            _ => {
+                self.tokenless_audio(video_id, client, Choice::Within(None))
+                    .await?
+            }
+        };
+        self.open_format(video_id, format, client).await
+    }
+
+    /// The stream `client`, one of the [`TOKENLESS`] ones, offers for `video_id`, picked as
+    /// `choice` says.
+    async fn tokenless_audio(
+        &self,
+        video_id: &str,
+        client: Client,
+        choice: Choice,
+    ) -> Result<AudioFormat> {
+        match client {
+            Client::VisionOs | Client::IosProducer => {
+                self.guest_audio(video_id, client, choice).await
+            }
+            _ => self.guest_ciphered(video_id, client, choice).await,
+        }
+    }
+
     /// Starts the body of `format`, which `client` handed out, and lets it renew through the
     /// same client.
     async fn open_format(
@@ -216,19 +265,42 @@ impl YtMusic {
     /// A fresh url for the `itag` stream of `video_id`, for a stream the host stopped serving
     /// partway through.
     ///
-    /// A stream from the embedded player asks it again, since its urls need no token. Any other
-    /// stream was most likely refused for its cold start token after its first megabyte, so it
-    /// waits for a minted token and asks the signed-in client. It fails when no token arrives in
-    /// time or the player no longer offers that itag, since a different file cannot carry on
-    /// from the same byte.
+    /// A stream from the TV app, the Studio app or the embedded player asks the same client
+    /// again, since its urls need no token. visionOS sometimes refuses its own stream after the
+    /// first megabyte, so its stream asks the [`STAND_INS`] for the same itag first and takes the
+    /// first url the host serves. The ads the TV app waits out pass while the first megabyte
+    /// plays. Any other stream was most likely refused for its cold start token, so it waits for
+    /// a minted token and asks the signed-in client. It fails when no token arrives in time or
+    /// the player no longer offers that itag, since a different file cannot carry on from the
+    /// same byte.
     pub(crate) async fn renewed_audio(
         &self,
         video_id: &str,
         itag: u32,
         from: Client,
     ) -> Result<AudioFormat> {
-        if from == Client::Embedded {
-            return self.embedded_audio(video_id, Choice::Itag(itag)).await;
+        match from {
+            Client::TvSamsung | Client::IosProducer | Client::Embedded => {
+                return self
+                    .tokenless_audio(video_id, from, Choice::Itag(itag))
+                    .await;
+            }
+            Client::VisionOs => {
+                for stand_in in STAND_INS {
+                    match self
+                        .tokenless_audio(video_id, stand_in, Choice::Itag(itag))
+                        .await
+                    {
+                        Ok(format) if self.serves(&format).await => return Ok(format),
+                        Ok(_) => {}
+                        Err(error) => log::debug!(
+                            "player: {} has no fresh url for {video_id} ({error:#})",
+                            stand_in.name()
+                        ),
+                    }
+                }
+            }
+            Client::Music | Client::Web | Client::Tv => {}
         }
         let binding = self
             .stream_binding(video_id)
@@ -269,29 +341,47 @@ impl YtMusic {
         Ok((format, data))
     }
 
-    async fn guest_audio(&self, video_id: &str, ceiling: Option<u32>) -> Result<AudioFormat> {
-        let response = self.guest_player(video_id).await?;
+    /// The stream `client` offers for `video_id` as a guest, for a client whose urls need no
+    /// deciphering, picked as `choice` says.
+    async fn guest_audio(
+        &self,
+        video_id: &str,
+        client: Client,
+        choice: Choice,
+    ) -> Result<AudioFormat> {
+        let response = self.guest_player(video_id, client).await?;
         let audio: Vec<AudioFormat> = playable(&response, video_id)?
             .iter()
-            .filter_map(|format| audio_format(format, Client::VisionOs))
+            .filter_map(|format| audio_format(format, client))
             .collect();
         log::debug!(
             "player: {} offers {video_id} as {}",
-            Client::VisionOs.name(),
+            client.name(),
             offered(audio.iter().map(|format| (format.itag, format.bitrate)))
         );
-        choose(audio, ceiling, |format| (&format.mime, format.bitrate))
-            .with_context(|| format!("no direct audio stream for {video_id}"))
+        let chosen = match choice {
+            Choice::Itag(itag) => audio.into_iter().find(|format| format.itag == itag),
+            Choice::Premium => None,
+            Choice::Within(ceiling) => {
+                choose(audio, ceiling, |format| (&format.mime, format.bitrate))
+            }
+        };
+        chosen.with_context(|| format!("no direct audio stream for {video_id}"))
     }
 
-    /// The embedded player's stream for `video_id`, asked as a guest. Its urls go out without a
-    /// proof-of-origin token, which YouTube does not ask of this client.
-    async fn embedded_audio(&self, video_id: &str, choice: Choice) -> Result<AudioFormat> {
-        let (chosen, solver) = self
-            .ciphered_streams(video_id, Client::Embedded, choice)
-            .await?;
+    /// The stream `client` offers for `video_id`, asked as a guest and deciphered. Its url
+    /// goes out without a proof-of-origin token, which YouTube does not ask of the TV app and
+    /// did not ask of the embedded player until November 2026.
+    async fn guest_ciphered(
+        &self,
+        video_id: &str,
+        client: Client,
+        choice: Choice,
+    ) -> Result<AudioFormat> {
+        let (chosen, solver, response) = self.ciphered_streams(video_id, client, choice).await?;
         let url = decipher(&solver, &chosen).await?;
-        Ok(chosen.into_format(url, Client::Embedded))
+        sit_out_ads(&response, video_id, client).await?;
+        Ok(chosen.into_format(url, client))
     }
 
     /// The signed-in client's stream for `video_id` as `choice` picks it. A Premium stream goes
@@ -318,21 +408,25 @@ impl YtMusic {
         video_id: &str,
         choice: Choice,
     ) -> Result<(Ciphered, Arc<crate::deobf::Solver>)> {
-        self.ciphered_streams(video_id, Client::Music, choice).await
+        let (chosen, solver, _) = self
+            .ciphered_streams(video_id, Client::Music, choice)
+            .await?;
+        Ok((chosen, solver))
     }
 
-    /// Asks `client` for the streams of `video_id` and picks one as `choice` says. The signed-in
-    /// client is asked with the session's cookies and the embedded player as a guest. Neither
-    /// player request carries a token, as yt-dlp sends none for either client.
+    /// Asks `client` for the streams of `video_id` and picks one as `choice` says, handing back
+    /// the player response beside it for what else it says. The signed-in client is asked with
+    /// the session's cookies and every other client as a guest. No player request carries a
+    /// token, as yt-dlp sends none for these clients.
     async fn ciphered_streams(
         &self,
         video_id: &str,
         client: Client,
         choice: Choice,
-    ) -> Result<(Ciphered, Arc<crate::deobf::Solver>)> {
+    ) -> Result<(Ciphered, Arc<crate::deobf::Solver>, Value)> {
         let solver = match choice {
             Choice::Premium => self.solver_soon().await?,
-            Choice::Itag(_) | Choice::Within(_) => self.solver().await?,
+            _ => self.solver().await?,
         };
         log::debug!(
             "player: asking {} for {video_id}, player {} sts {}",
@@ -394,11 +488,13 @@ impl YtMusic {
                     .with_context(|| format!("no addressable audio stream for {video_id}"))?
             }
         };
-        Ok((chosen, solver))
+        Ok((chosen, solver, response))
     }
 
-    async fn guest_player(&self, video_id: &str) -> Result<Value> {
-        let response = self.guest_request(video_id, None).await?;
+    /// The player response `client` gives a guest for `video_id`. A response that wants a
+    /// sign-in is asked once more as the fresh visitor it names.
+    async fn guest_player(&self, video_id: &str, client: Client) -> Result<Value> {
+        let response = self.guest_request(video_id, client, None).await?;
         if playability(&response).status != "LOGIN_REQUIRED" {
             return Ok(response);
         }
@@ -411,7 +507,7 @@ impl YtMusic {
         };
         log::debug!("player: the stream visitor was refused, priming a fresh one");
         self.adopt_visitor(issued.clone()).await;
-        self.guest_request(video_id, Some(&issued)).await
+        self.guest_request(video_id, client, Some(&issued)).await
     }
 
     /// What the embed page of `video_id` hands its player. YouTube refuses an embedded player
@@ -443,7 +539,12 @@ impl YtMusic {
         })
     }
 
-    async fn guest_request(&self, video_id: &str, guest: Option<&str>) -> Result<Value> {
+    async fn guest_request(
+        &self,
+        video_id: &str,
+        client: Client,
+        guest: Option<&str>,
+    ) -> Result<Value> {
         let payload = json!({
             "videoId": video_id,
             "contentCheckOk": true,
@@ -453,7 +554,7 @@ impl YtMusic {
                 "contentPlaybackContext": { "html5Preference": "HTML5_PREF_WANTS" }
             },
         });
-        self.execute_visiting("player", Client::VisionOs, payload, false, guest)
+        self.execute_visiting("player", client, payload, false, guest)
             .await
     }
 
@@ -803,6 +904,88 @@ fn audio_format(format: &Value, client: Client) -> Option<AudioFormat> {
             .map(|db| db as f32),
         user_agent: client.user_agent(),
     })
+}
+
+/// Waits until the stream host serves the streams of `response`, which it holds back until the
+/// ads before the video would have run, as yt-dlp waits. A break longer than [`AD_LIMIT`]
+/// fails instead, so the track goes to the next client.
+async fn sit_out_ads(response: &Value, video_id: &str, client: Client) -> Result<()> {
+    let wait = ad_break(response);
+    if wait.is_zero() {
+        return Ok(());
+    }
+    if wait > AD_LIMIT {
+        bail!(
+            "{} holds {video_id} back for {wait:?} of ads",
+            client.name()
+        );
+    }
+    log::debug!(
+        "player: {} holds {video_id} back for {wait:?} of ads",
+        client.name()
+    );
+    tokio::time::sleep(wait).await;
+    Ok(())
+}
+
+/// How long the ads before the video run in `response`, each counted to the moment it can be
+/// skipped when it can. yt-dlp reads the same two places a pre-roll is placed.
+fn ad_break(response: &Value) -> Duration {
+    let placed = response
+        .get("adPlacements")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|placement| {
+            placement
+                .pointer("/adPlacementRenderer/config/adPlacementConfig/kind")
+                .and_then(Value::as_str)
+                == Some("AD_PLACEMENT_KIND_START")
+        })
+        .filter_map(|placement| placement.pointer("/adPlacementRenderer/renderer"));
+    let slotted = response
+        .get("adSlots")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|slot| {
+            slot.pointer("/adSlotRenderer/adSlotMetadata/triggerEvent")
+                .and_then(Value::as_str)
+                == Some("SLOT_TRIGGER_EVENT_BEFORE_CONTENT")
+        })
+        .filter_map(|slot| {
+            slot.pointer(
+                "/adSlotRenderer/fulfillmentContent/fulfilledLayout/playerBytesAdLayoutRenderer/renderingContent",
+            )
+        })
+        .flat_map(|content| {
+            let sequence = content
+                .pointer("/playerBytesSequentialLayoutRenderer/sequentialLayouts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|layout| {
+                    layout.pointer("/playerBytesAdLayoutRenderer/renderingContent")
+                });
+            std::iter::once(content).chain(sequence)
+        });
+    placed
+        .chain(slotted)
+        .filter_map(|renderer| renderer.get("instreamVideoAdRenderer"))
+        .filter_map(ad_length)
+        .sum()
+}
+
+/// How long one video ad holds the stream back: until it can be skipped, or its whole length.
+fn ad_length(ad: &Value) -> Option<Duration> {
+    let skip = ad.get("skipOffsetMilliseconds").and_then(Value::as_f64);
+    if let Some(skip) = skip.and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok()) {
+        return Some(skip);
+    }
+    let vars = ad.get("playerVars").and_then(Value::as_str)?;
+    let query = reqwest::Url::parse(&format!("https://ad/?{vars}")).ok()?;
+    let seconds = param(&query, "length_seconds")?.parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds))
 }
 
 #[cfg(test)]
