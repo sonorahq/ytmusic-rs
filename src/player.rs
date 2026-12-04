@@ -214,8 +214,8 @@ impl YtMusic {
     }
 
     /// The stream `client` hands out for `video_id`, already arriving, with no fallback to any
-    /// other client. It is for probing one client, and the signed-in client goes out without a
-    /// proof-of-origin token.
+    /// other client at the start. It is for probing one client, and a stream the host stops
+    /// partway through renews as it would in playback.
     pub async fn open_audio_via(
         self: &Arc<Self>,
         video_id: &str,
@@ -267,11 +267,12 @@ impl YtMusic {
     ///
     /// A stream from the TV app, the Studio app or the embedded player asks the same client
     /// again, since its urls need no token. visionOS sometimes refuses its own stream after the
-    /// first megabyte, so its stream asks the [`STAND_INS`] for the same itag first. The ads
-    /// the TV app waits out pass while the first megabyte plays. Any other stream was most likely
-    /// refused for its cold start token, so it waits for a minted token and asks the signed-in
-    /// client. It fails when no token arrives in time or the player no longer offers that itag,
-    /// since a different file cannot carry on from the same byte.
+    /// first megabyte, so its stream asks the [`STAND_INS`] for the same itag first and takes the
+    /// first url the host serves. The ads the TV app waits out pass while the first megabyte
+    /// plays. Any other stream was most likely refused for its cold start token, so it waits for
+    /// a minted token and asks the signed-in client. It fails when no token arrives in time or
+    /// the player no longer offers that itag, since a different file cannot carry on from the
+    /// same byte.
     pub(crate) async fn renewed_audio(
         &self,
         video_id: &str,
@@ -290,7 +291,8 @@ impl YtMusic {
                         .tokenless_audio(video_id, stand_in, Choice::Itag(itag))
                         .await
                     {
-                        Ok(format) => return Ok(format),
+                        Ok(format) if self.serves(&format).await => return Ok(format),
+                        Ok(_) => {}
                         Err(error) => log::debug!(
                             "player: {} has no fresh url for {video_id} ({error:#})",
                             stand_in.name()
@@ -364,9 +366,7 @@ impl YtMusic {
                 choose(audio, ceiling, |format| (&format.mime, format.bitrate))
             }
         };
-        let chosen = chosen.with_context(|| format!("no direct audio stream for {video_id}"))?;
-        sit_out_ads(&response, video_id, client).await?;
-        Ok(chosen)
+        chosen.with_context(|| format!("no direct audio stream for {video_id}"))
     }
 
     /// The stream `client` offers for `video_id`, asked as a guest and deciphered. Its url
@@ -418,17 +418,14 @@ impl YtMusic {
     /// the player response beside it for what else it says. The signed-in client is asked with
     /// the session's cookies and every other client as a guest. No player request carries a
     /// token, as yt-dlp sends none for these clients.
-    ///
-    /// The TV app waits for the solver only as long as [`solver_soon`](YtMusic::solver_soon)
-    /// allows, so a cold start moves on to the next client rather than holding the track.
     async fn ciphered_streams(
         &self,
         video_id: &str,
         client: Client,
         choice: Choice,
     ) -> Result<(Ciphered, Arc<crate::deobf::Solver>, Value)> {
-        let solver = match (client, choice) {
-            (Client::TvSamsung, _) | (_, Choice::Premium) => self.solver_soon().await?,
+        let solver = match choice {
+            Choice::Premium => self.solver_soon().await?,
             _ => self.solver().await?,
         };
         log::debug!(
@@ -981,8 +978,9 @@ fn ad_break(response: &Value) -> Duration {
 
 /// How long one video ad holds the stream back: until it can be skipped, or its whole length.
 fn ad_length(ad: &Value) -> Option<Duration> {
-    if let Some(skip) = ad.get("skipOffsetMilliseconds").and_then(Value::as_f64) {
-        return Some(Duration::from_secs_f64(skip / 1000.0));
+    let skip = ad.get("skipOffsetMilliseconds").and_then(Value::as_f64);
+    if let Some(skip) = skip.and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok()) {
+        return Some(skip);
     }
     let vars = ad.get("playerVars").and_then(Value::as_str)?;
     let query = reqwest::Url::parse(&format!("https://ad/?{vars}")).ok()?;

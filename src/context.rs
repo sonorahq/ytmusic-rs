@@ -12,7 +12,8 @@ pub enum Client {
     Tv,
     VisionOs,
     /// The TV app as a Samsung Tizen set ships it. Its streams need deciphering but no
-    /// proof-of-origin token, so it is the first client a track is asked from, as in yt-dlp.
+    /// proof-of-origin token. The host holds them back for the length of the ads, so it is asked
+    /// after the clients that get direct urls.
     TvSamsung,
     /// The YouTube Studio app for iPhone. It is served direct urls with no token, AAC among
     /// them, including for a video made for kids, which visionOS refuses.
