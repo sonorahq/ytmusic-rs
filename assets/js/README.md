@@ -7,6 +7,6 @@
 | `astring.js` | [astring](https://github.com/davidbonnet/astring) | MIT       |
 | `prelude.js` | this repo                                         | —         |
 
-`solver.js` is `dist/yt.solver.core.js` built from yt-dlp/ejs at commit `c47fb1b`. It asks for
+`solver.js` is `dist/yt.solver.core.js` built from yt-dlp/ejs at commit `6ff3d80`. It asks for
 `meriyah` and `astring` through `require`, which `prelude.js` answers with the globals of that
 name.
