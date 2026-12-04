@@ -150,6 +150,33 @@ async fn main() -> anyhow::Result<()> {
                 mark.elapsed()
             );
         }
+        "via" => {
+            let (name, id) = argument
+                .split_once(':')
+                .unwrap_or(("tv_samsung", argument.as_str()));
+            let client = match name {
+                "tv_samsung" => ytmusic::Client::TvSamsung,
+                "visionos" => ytmusic::Client::VisionOs,
+                "embedded" => ytmusic::Client::Embedded,
+                "ios_producer" => ytmusic::Client::IosProducer,
+                "music" => ytmusic::Client::Music,
+                other => anyhow::bail!("unknown client {other}"),
+            };
+            let mark = std::time::Instant::now();
+            let (format, mut stream) = api.open_audio_via(id, client).await?;
+            let mut got = 0usize;
+            while let Some(chunk) = stream.chunk().await? {
+                got += chunk.len();
+            }
+            println!(
+                "{name} itag={} codec={} {} of {:?} bytes in {:?}",
+                format.itag,
+                format.codec,
+                got,
+                stream.total(),
+                mark.elapsed()
+            );
+        }
         "liked" => {
             for track in api.liked_songs().await? {
                 println!(
@@ -293,6 +320,9 @@ async fn main() -> anyhow::Result<()> {
                 ("music", Client::Music),
                 ("tv", Client::Tv),
                 ("visionos", Client::VisionOs),
+                ("tv_samsung", Client::TvSamsung),
+                ("embedded", Client::Embedded),
+                ("ios_producer", Client::IosProducer),
             ];
             for (label, client) in clients {
                 for auth in [true, false] {
