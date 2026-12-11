@@ -323,7 +323,8 @@ impl YtMusic {
         let later = format
             .content_length
             .map_or(0, |n| n.saturating_sub(1).min(LATER_BYTE));
-        let (first, deep) = tokio::join!(
+        // try_join: a refusal at either byte answers at once, without waiting on the other.
+        let probes = tokio::try_join!(
             range(&self.http, &format.url, format.user_agent, 0, 0),
             async {
                 match later {
@@ -332,7 +333,7 @@ impl YtMusic {
                 }
             },
         );
-        match first.and(deep) {
+        match probes {
             Ok(_) => true,
             Err(error) => {
                 log::debug!(
