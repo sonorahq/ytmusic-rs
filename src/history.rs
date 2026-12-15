@@ -20,16 +20,27 @@ impl YtMusic {
         if !self.is_authenticated() {
             return Ok(());
         }
+        let solver = self.solver().await?;
         let cpn = random_string(16);
         let payload = json!({
             "videoId": video_id,
             "cpn": cpn,
             "contentCheckOk": true,
             "racyCheckOk": true,
+            "playbackContext": {
+                "contentPlaybackContext": {
+                    "html5Preference": "HTML5_PREF_WANTS",
+                    "signatureTimestamp": solver.sts(),
+                }
+            },
         });
         let response = self.execute("player", Client::Music, payload).await?;
-        let url = playback_ping(&response, &cpn)
-            .with_context(|| format!("the player names no playback ping for {video_id}"))?;
+        let url = playback_ping(&response, &cpn).with_context(|| {
+            format!(
+                "the player names no playback ping for {video_id} (status: {:?})",
+                response.pointer("/playabilityStatus/status")
+            )
+        })?;
         self.ping(&url).await?;
         log::debug!("history: recorded a play of {video_id}");
         Ok(())
