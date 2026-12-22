@@ -116,6 +116,7 @@ pub struct YtMusic {
     authuser: usize,
     page_id: Option<String>,
     pub(crate) resolve_cache: crate::dedup::ResolveCache,
+    pub(crate) resolving: crate::library::Resolving,
     pub(crate) po_tokens: crate::potoken::PoTokens,
     /// The account's data sync id, once it has been looked for. The inner `None` records a
     /// look that found nothing, so a signed-in run asks Google for it exactly once.
@@ -174,6 +175,7 @@ impl YtMusic {
             authuser: 0,
             page_id: None,
             resolve_cache: crate::dedup::ResolveCache::memory(),
+            resolving: crate::library::Resolving::default(),
             po_tokens: crate::potoken::PoTokens::default(),
             data_sync: RwLock::new(None),
             flags: RwLock::new(None),
