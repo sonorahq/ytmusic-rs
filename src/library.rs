@@ -1,8 +1,14 @@
+use std::{
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
 use anyhow::Result;
 use serde_json::{Value, json};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::browse::MAX_PAGES;
-use crate::client::YtMusic;
+use crate::client::{NetworkBlocked, YtMusic};
 use crate::context::Client;
 use crate::dedup;
 use crate::models::{Album, Identity, Playlist, Profile, Track, TrackKind};
@@ -13,6 +19,41 @@ pub const LIKED_SONGS: &str = "LM";
 const LIBRARY_ALBUMS: &str = "FEmusic_liked_albums";
 const LIBRARY_PLAYLISTS: &str = "FEmusic_liked_playlists";
 const RESOLVE_CONCURRENCY: usize = 6;
+
+/// How long no video is searched for after Google refused the network. Asking on keeps the
+/// network refused for longer.
+const RESOLVE_PAUSE: Duration = Duration::from_secs(10 * 60);
+
+/// The turns the searches for the songs behind videos take, over every list being read at once.
+pub(crate) struct Resolving {
+    turns: Semaphore,
+    refused: Mutex<Option<Instant>>,
+}
+
+impl Default for Resolving {
+    fn default() -> Self {
+        Self {
+            turns: Semaphore::new(RESOLVE_CONCURRENCY),
+            refused: Mutex::new(None),
+        }
+    }
+}
+
+impl Resolving {
+    /// Waits for a free turn, or answers `None` while Google refuses the network.
+    async fn turn(&self) -> Option<SemaphorePermit<'_>> {
+        let turn = self.turns.acquire().await.ok()?;
+        let refused = *self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        match refused {
+            Some(at) if at.elapsed() < RESOLVE_PAUSE => None,
+            _ => Some(turn),
+        }
+    }
+
+    fn pause(&self) {
+        *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+}
 
 impl YtMusic {
     pub async fn liked_songs(&self) -> Result<Vec<Track>> {
@@ -47,26 +88,37 @@ impl YtMusic {
         Ok(dedup::collapse(resolved))
     }
 
+    /// The song behind a video, from the cache or from a search that waits its turn. None are sent
+    /// for a while after Google refuses the network. Only an answer is cached, since a search that
+    /// failed says nothing about the song.
+    async fn song_for(&self, video_id: String, track: &Track) -> Option<Track> {
+        if let Some(cached) = self.resolve_cache.get(&video_id).await {
+            return cached;
+        }
+        let _turn = self.resolving.turn().await?;
+        match self.resolve_song(track).await {
+            Ok(song) => {
+                self.resolve_cache.put(video_id, song.clone()).await;
+                song
+            }
+            Err(error) => {
+                if error.is::<NetworkBlocked>() {
+                    self.resolving.pause();
+                }
+                None
+            }
+        }
+    }
+
     pub async fn swap_playable(self: &std::sync::Arc<Self>, tracks: Vec<Track>) -> Vec<Track> {
-        use tokio::sync::Semaphore;
-        let limit = std::sync::Arc::new(Semaphore::new(RESOLVE_CONCURRENCY));
         let mut tasks = tokio::task::JoinSet::new();
         for (index, mut track) in tracks.into_iter().enumerate() {
             let api = self.clone();
-            let limit = limit.clone();
             tasks.spawn(async move {
                 let Some(video_id) = track.video_id.clone().filter(|_| track.is_video()) else {
                     return (index, track);
                 };
-                let song = match api.resolve_cache.get(&video_id).await {
-                    Some(cached) => cached,
-                    None => {
-                        let _permit = limit.acquire().await;
-                        let resolved = api.resolve_song(&track).await.ok().flatten();
-                        api.resolve_cache.put(video_id, resolved.clone()).await;
-                        resolved
-                    }
-                };
+                let song = api.song_for(video_id, &track).await;
                 if let Some(song) = song {
                     track.video_id = song.video_id;
                     if song.duration.is_some() {
@@ -92,12 +144,9 @@ impl YtMusic {
     }
 
     pub async fn resolve_videos(self: &std::sync::Arc<Self>, tracks: Vec<Track>) -> Vec<Track> {
-        use tokio::sync::Semaphore;
-        let limit = std::sync::Arc::new(Semaphore::new(RESOLVE_CONCURRENCY));
         let mut tasks = tokio::task::JoinSet::new();
         for (index, track) in tracks.into_iter().enumerate() {
             let api = self.clone();
-            let limit = limit.clone();
             tasks.spawn(async move {
                 if !track.is_video() {
                     return (index, track);
@@ -105,13 +154,8 @@ impl YtMusic {
                 let Some(video_id) = track.video_id.clone() else {
                     return (index, track);
                 };
-                if let Some(cached) = api.resolve_cache.get(&video_id).await {
-                    return (index, cached.unwrap_or(track));
-                }
-                let _permit = limit.acquire().await;
-                let resolved = api.resolve_song(&track).await.ok().flatten();
-                api.resolve_cache.put(video_id, resolved.clone()).await;
-                (index, resolved.unwrap_or(track))
+                let song = api.song_for(video_id, &track).await;
+                (index, song.unwrap_or(track))
             });
         }
         let mut resolved: Vec<(usize, Track)> = Vec::new();
