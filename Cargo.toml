@@ -25,7 +25,7 @@ sha1 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs"] }
 regex-lite = "0.1"
-rquickjs = "0.12"
+rquickjs = "0.15"
 
 [dev-dependencies]
 env_logger = "0.11"
