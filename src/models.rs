@@ -69,6 +69,9 @@ pub struct Album {
     pub kind: AlbumKind,
     pub year: Option<i32>,
     pub track_count: Option<u32>,
+    /// Whether the release carries the explicit badge.
+    #[serde(default)]
+    pub explicit: bool,
     pub thumbnails: Vec<Thumbnail>,
 }
 
