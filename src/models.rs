@@ -85,6 +85,10 @@ pub struct Playlist {
     pub id: String,
     pub title: String,
     pub author: Option<String>,
+    /// The channel of `author`. A playlist of the listener's own and one YouTube Music made
+    /// name none.
+    #[serde(default)]
+    pub author_id: Option<String>,
     pub owned: bool,
     pub public: Option<bool>,
     pub track_count: Option<u32>,
@@ -126,6 +130,10 @@ pub struct Profile {
     pub name: String,
     pub email: Option<String>,
     pub thumbnails: Vec<Thumbnail>,
+    /// The channel the account acts as. Only [`YtMusic::profile`](crate::YtMusic::profile) of a
+    /// signed-in client learns it, and an account that never made a channel has none.
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -266,20 +266,9 @@ impl YtMusic {
             .or_else(|| parse::find_renderer(&response, "musicDetailHeaderRenderer"))
             .context("playlist response has no header")?;
         let title = header.run_text(&["title"]).unwrap_or_default();
-        let author = match editable {
-            true => None,
-            false => header
-                .runs(&["straplineTextOne"])
-                .iter()
-                .chain(header.runs(&["subtitle"]).iter())
-                .filter_map(|run| run.str_at(&["text"]))
-                .find(|text| {
-                    !matches!(*text, " • " | ", ")
-                        && !text.starts_with("Playlist")
-                        && !text.starts_with("Album")
-                        && parse_year(text).is_none()
-                })
-                .map(str::to_string),
+        let (author, author_id) = match editable {
+            true => (None, None),
+            false => playlist_author(header),
         };
         let track_count = header
             .runs(&["secondSubtitle"])
@@ -295,6 +284,7 @@ impl YtMusic {
                 id: browse_id.trim_start_matches("VL").to_string(),
                 title,
                 author,
+                author_id,
                 owned: editable,
                 public: privacy.as_deref().map(|status| status == "PUBLIC"),
                 track_count: track_count.or(Some(tracks.len() as u32)),
@@ -317,6 +307,32 @@ impl YtMusic {
             continuation: next_continuation(&response),
         })
     }
+}
+
+/// Who the page of a playlist credits and their channel, from its `header`.
+fn playlist_author(header: &Value) -> (Option<String>, Option<String>) {
+    if let Some((name, id)) = parse::stacked_author(header) {
+        return (Some(name), id);
+    }
+    let lines = [
+        header.runs(&["straplineTextOne"]),
+        header.runs(&["subtitle"]),
+    ];
+    if let Some((name, id)) = lines.iter().find_map(|runs| parse::linked_author(runs)) {
+        return (Some(name), Some(id));
+    }
+    let name = lines
+        .into_iter()
+        .flatten()
+        .filter_map(|run| run.str_at(&["text"]))
+        .find(|text| {
+            !matches!(*text, " • " | ", ")
+                && !text.starts_with("Playlist")
+                && !text.starts_with("Album")
+                && parse_year(text).is_none()
+        })
+        .map(str::to_string);
+    (name, None)
 }
 
 fn collect_list_tracks(response: &Value, tracks: &mut Vec<Track>) {
