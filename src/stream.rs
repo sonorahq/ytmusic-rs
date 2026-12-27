@@ -75,8 +75,6 @@ pub struct Locator {
 struct Link {
     url: String,
     agent: &'static str,
-    /// The node that stayed silent when its spare answered, which a renewed url steers clear of.
-    silent: Option<String>,
 }
 
 /// What a stream needs to ask the player for a fresh url of the same file.
@@ -98,7 +96,6 @@ impl AudioStream {
                 link: Arc::new(Mutex::new(Link {
                     url: format.url.clone(),
                     agent: format.user_agent,
-                    silent: None,
                 })),
                 total: format.content_length,
                 renewal: None,
@@ -269,22 +266,24 @@ impl Locator {
         let format = client
             .renewed_audio(&renewal.video_id, renewal.itag, renewal.from)
             .await?;
+        self.adopt(format)
+    }
+
+    /// Makes the url of `format` the one every holder asks with, just as it is, since the host
+    /// it points at has been checked. Fails when it names a file of another length.
+    fn adopt(&self, format: AudioFormat) -> Result<String> {
         if format.content_length != self.total {
             bail!(
                 "the renewed url for {} is {:?} bytes long, not {:?}",
-                renewal.video_id,
+                self.video_id(),
                 format.content_length,
                 self.total
             );
         }
         let mut link = self.link.lock().unwrap_or_else(PoisonError::into_inner);
-        let silent = link.silent.is_some() && link.silent == node(&format.url);
-        link.url = match silent {
-            true => spare(&format.url).unwrap_or(format.url),
-            false => format.url,
-        };
+        link.url.clone_from(&format.url);
         link.agent = format.user_agent;
-        Ok(link.url.clone())
+        Ok(format.url)
     }
 
     /// Makes `served` the url every holder asks with, after its host answered in place of the
@@ -292,7 +291,6 @@ impl Locator {
     fn moved(&self, asked: &str, served: String) {
         let mut link = self.link.lock().unwrap_or_else(PoisonError::into_inner);
         if link.url == asked {
-            link.silent = node(asked);
             link.url = served;
         }
     }
@@ -414,7 +412,9 @@ async fn ask(
         })?;
     let status = response.status();
     if !status.is_success() {
-        bail!(Refused(status));
+        return Err(
+            anyhow::Error::new(Refused(status)).context(format!("{} refused the range", host(url)))
+        );
     }
     Ok(response)
 }
@@ -451,13 +451,6 @@ fn spare(url: &str) -> Option<String> {
     Some(parsed.into())
 }
 
-/// The node `url` points at, the part of its host that `mn` lists.
-fn node(url: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(url).ok()?;
-    let (_, rest) = parsed.host_str()?.split_once("---")?;
-    Some(rest.split_once('.')?.0.to_string())
-}
-
 /// The host of `url` for the log, which must not carry the signed rest of it.
 fn host(url: &str) -> String {
     reqwest::Url::parse(url)
@@ -483,15 +476,24 @@ mod tests {
     enum Near {
         Silent,
         Refusing,
+        /// Answers that the body follows and closes before all of it has.
+        Broken,
         Late(Duration),
     }
 
+    /// How many requests each of the mocked hosts got.
+    #[derive(Default)]
+    struct Asked {
+        near: AtomicUsize,
+        spare: AtomicUsize,
+    }
+
     /// Both stream hosts on one local port, told apart by the `Host` header. The spare one
-    /// always serves and counts what it was asked.
-    async fn hosts(near: Near) -> (reqwest::Client, String, Arc<AtomicUsize>) {
+    /// always serves.
+    async fn hosts(near: Near) -> (reqwest::Client, String, Arc<Asked>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let asked = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(Asked::default());
         let count = asked.clone();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
@@ -501,16 +503,21 @@ mod tests {
                     let read = socket.read(&mut head).await.unwrap_or_default();
                     let head = String::from_utf8_lossy(&head[..read]).into_owned();
                     let mut status = "206 Partial Content";
-                    match (head.contains(SPARE), near) {
-                        (true, _) => {
-                            count.fetch_add(1, Ordering::SeqCst);
-                        }
+                    let mut body = "abcd";
+                    let at_spare = head.contains(SPARE);
+                    match at_spare {
+                        true => count.spare.fetch_add(1, Ordering::SeqCst),
+                        false => count.near.fetch_add(1, Ordering::SeqCst),
+                    };
+                    match (at_spare, near) {
+                        (true, _) => {}
+                        (false, Near::Broken) => body = "ab",
                         (false, Near::Silent) => std::future::pending().await,
                         (false, Near::Refusing) => status = "403 Forbidden",
                         (false, Near::Late(wait)) => tokio::time::sleep(wait).await,
                     }
                     let answer = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
+                        "HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{body}"
                     );
                     socket.write_all(answer.as_bytes()).await.ok();
                 });
@@ -552,7 +559,7 @@ mod tests {
         let other =
             "https://rr2---sn-b.googlevideo.com/videoplayback?mn=sn-a%2Csn-b&fvip=2&sig=x%3D";
         assert_eq!(spare(url).as_deref(), Some(other));
-        assert_eq!(node(&spare(other).unwrap()).as_deref(), Some("sn-a"));
+        assert_eq!(host(&spare(other).unwrap()), "rr2---sn-a.googlevideo.com");
         for lone in [
             "https://rr4---sn-a.googlevideo.com/videoplayback?mn=sn-a&fvip=2",
             "https://rr4---sn-a.googlevideo.com/videoplayback",
@@ -569,13 +576,51 @@ mod tests {
         let mut stream = AudioStream::open(http, &format(url)).await.unwrap();
         assert!(started.elapsed() < STALL / 2);
         assert_eq!(stream.chunk().await.unwrap().as_deref(), Some(&b"abcd"[..]));
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(asked.spare.load(Ordering::SeqCst), 1);
         // A second download started from the locator goes straight to the host that answered.
         assert_eq!(host(&stream.locator().request().0), SPARE);
-        assert_eq!(
-            stream.locator().link.lock().unwrap().silent.as_deref(),
-            Some("sn-near")
-        );
+    }
+
+    #[tokio::test]
+    async fn a_renewed_url_keeps_the_host_it_was_checked_at() {
+        let (http, url, _) = hosts(Near::Silent).await;
+        let stream = AudioStream::open(http, &format(url.clone())).await.unwrap();
+        let locator = stream.locator();
+        assert_eq!(host(&locator.request().0), SPARE);
+        assert_eq!(locator.adopt(format(url.clone())).unwrap(), url);
+        assert_eq!(locator.request().0, url);
+    }
+
+    #[tokio::test]
+    async fn a_check_reads_the_body_and_names_the_host_that_served() {
+        let checked = async |near| {
+            let (http, url, _) = hosts(near).await;
+            let mut api = YtMusic::anonymous();
+            api.http = http;
+            api.served(format(url)).await
+        };
+        assert_eq!(host(&checked(Near::Silent).await.unwrap().url), SPARE);
+        let broken = format!("{:#}", checked(Near::Broken).await.unwrap_err());
+        assert!(broken.contains("cannot read"), "{broken}");
+        assert!(!broken.contains("SECRET"), "{broken}");
+        assert!(checked(Near::Refusing).await.unwrap_err().is::<Refused>());
+    }
+
+    #[tokio::test]
+    async fn a_download_stays_with_the_host_that_answered() {
+        let (http, url, asked) = hosts(Near::Silent).await;
+        let mut api = YtMusic::anonymous();
+        api.http = http;
+        let ranges = 12;
+        let whole = AudioFormat {
+            content_length: Some(ranges * CHUNK),
+            ..format(url)
+        };
+        let data = api.download(&whole).await.unwrap();
+        assert_eq!(data, b"abcd".repeat(ranges as usize));
+        // Only the ranges asked for before any answer came in go to the silent host.
+        assert_eq!(asked.near.load(Ordering::SeqCst), crate::player::PARALLEL);
+        assert_eq!(asked.spare.load(Ordering::SeqCst), ranges as usize);
     }
 
     #[tokio::test]
@@ -583,7 +628,9 @@ mod tests {
         let (http, url, asked) = hosts(Near::Refusing).await;
         let refused = AudioStream::open(http, &format(url)).await.err().unwrap();
         assert!(refused.is::<Refused>());
-        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        let told = format!("{refused:#}");
+        assert!(told.contains(NEAR) && !told.contains("SECRET"), "{told}");
+        assert_eq!(asked.spare.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -591,7 +638,7 @@ mod tests {
         let (http, url, asked) = hosts(Near::Late(HEDGE / 4)).await;
         let stream = AudioStream::open(http, &format(url)).await.unwrap();
         assert_eq!(host(&stream.locator().request().0), NEAR);
-        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert_eq!(asked.spare.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
