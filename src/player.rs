@@ -46,6 +46,10 @@ const STAND_INS: [Client; 2] = [Client::IosProducer, Client::TvSamsung];
 /// break goes to the next client instead.
 const AD_LIMIT: Duration = Duration::from_secs(8);
 
+/// How long a client may take to answer a player request before the next one is asked. Without
+/// a limit one silent request would use up all the time a track has to start.
+const ANSWER: Duration = Duration::from_secs(8);
+
 /// What an embed page hands its player: the host flags and the visitor they were issued to.
 struct EmbedPage {
     flags: String,
@@ -123,9 +127,9 @@ impl YtMusic {
                 .tokenless_audio(video_id, client, Choice::Within(None))
                 .await;
             match found {
-                Ok(format) => match self.serves(&format).await {
-                    true => return Ok(format),
-                    false => {
+                Ok(format) => match self.served(format).await {
+                    Some(format) => return Ok(format),
+                    None => {
                         refusals.push(format!("the stream host refused the {} url", client.name()))
                     }
                 },
@@ -291,8 +295,11 @@ impl YtMusic {
                         .tokenless_audio(video_id, stand_in, Choice::Itag(itag))
                         .await
                     {
-                        Ok(format) if self.serves(&format).await => return Ok(format),
-                        Ok(_) => {}
+                        Ok(format) => {
+                            if let Some(format) = self.served(format).await {
+                                return Ok(format);
+                            }
+                        }
                         Err(error) => log::debug!(
                             "player: {} has no fresh url for {video_id} ({error:#})",
                             stand_in.name()
@@ -315,16 +322,17 @@ impl YtMusic {
         signed(chosen, &solver, &token).await
     }
 
-    /// Whether the stream host will serve this url, asked with the smallest range there is.
-    async fn serves(&self, format: &AudioFormat) -> bool {
-        match range(&self.http, &format.url, format.user_agent, 0, 0).await {
-            Ok(_) => true,
+    /// `format` when a stream host will serve it, with its url at the host that did, asked with
+    /// the smallest range there is.
+    async fn served(&self, format: AudioFormat) -> Option<AudioFormat> {
+        match crate::stream::request(&self.http, &format.url, format.user_agent, 0, 0).await {
+            Ok((url, _)) => Some(AudioFormat { url, ..format }),
             Err(error) => {
                 log::debug!(
                     "player: itag {} is not being served: {error:#}",
                     format.itag
                 );
-                false
+                None
             }
         }
     }
@@ -448,7 +456,7 @@ impl YtMusic {
         });
         let mut visitor = None;
         if client == Client::Embedded {
-            match self.embed_page(video_id).await {
+            match answered(client, self.embed_page(video_id)).await {
                 Ok(page) => {
                     payload["playbackContext"]["contentPlaybackContext"]["encryptedHostFlags"] =
                         json!(page.flags);
@@ -458,9 +466,8 @@ impl YtMusic {
             }
         }
         let signed_in = client == Client::Music;
-        let response = self
-            .execute_visiting("player", client, payload, signed_in, visitor.as_deref())
-            .await?;
+        let asked = self.execute_visiting("player", client, payload, signed_in, visitor.as_deref());
+        let response = answered(client, asked).await?;
         let audio: Vec<Ciphered> = playable(&response, video_id)?
             .iter()
             .filter_map(ciphered)
@@ -554,8 +561,11 @@ impl YtMusic {
                 "contentPlaybackContext": { "html5Preference": "HTML5_PREF_WANTS" }
             },
         });
-        self.execute_visiting("player", client, payload, false, guest)
-            .await
+        answered(
+            client,
+            self.execute_visiting("player", client, payload, false, guest),
+        )
+        .await
     }
 
     pub async fn download(&self, format: &AudioFormat) -> Result<Vec<u8>> {
@@ -610,6 +620,13 @@ impl YtMusic {
     }
 }
 
+/// What `client` answers, or an error once it has taken longer than [`ANSWER`].
+async fn answered<T>(client: Client, asked: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(ANSWER, asked)
+        .await
+        .with_context(|| format!("{} did not answer in {ANSWER:?}", client.name()))?
+}
+
 async fn range(
     http: &reqwest::Client,
     url: &str,
@@ -617,8 +634,12 @@ async fn range(
     start: u64,
     end: u64,
 ) -> Result<Vec<u8>> {
-    let response = crate::stream::request(http, url, agent, start, end).await?;
-    let chunk = response.bytes().await.context("cannot read stream chunk")?;
+    let (_, response) = crate::stream::request(http, url, agent, start, end).await?;
+    let chunk = response
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("cannot read stream chunk")?;
     Ok(chunk.to_vec())
 }
 
@@ -751,7 +772,8 @@ fn with_pot(url: &str, token: &str) -> String {
     parsed.to_string()
 }
 
-fn param(url: &reqwest::Url, key: &str) -> Option<String> {
+/// The value of the query parameter `key` of `url`, decoded.
+pub(crate) fn param(url: &reqwest::Url, key: &str) -> Option<String> {
     url.query_pairs()
         .find(|(name, _)| name == key)
         .map(|(_, value)| value.into_owned())

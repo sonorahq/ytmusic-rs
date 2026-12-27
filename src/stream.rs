@@ -8,12 +8,16 @@
 //! handed it out, with a minted token when that client needs one, and read on from the same
 //! byte.
 //!
+//! A stream url names two hosts that keep the file, the one it points at and a spare. A host can
+//! be out of reach from one network while everything else works, so a host that stays silent has
+//! its spare asked as well, and the stream goes on with whichever answers.
+//!
 //! A [`Locator`] names the same file to anyone who reads it with requests of their own, such as
 //! a player starting a second download at a seek's target. It shares the url with the stream,
 //! so a url either of them renews is the one the other asks with next.
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use bytes::Bytes;
@@ -21,11 +25,15 @@ use bytes::Bytes;
 use crate::client::YtMusic;
 use crate::context::Client;
 use crate::models::AudioFormat;
+use crate::player::param;
 
 /// How much one request asks for. The stream host answers a range this long at full speed.
 pub const CHUNK: u64 = 1024 * 1024;
 /// How long a request or a read may go without a byte before the range is asked for again.
 const STALL: Duration = Duration::from_secs(8);
+/// How long a host may stay silent before the spare one is asked beside it. A host in reach
+/// answers in well under half of this.
+const HEDGE: Duration = Duration::from_secs(1);
 /// How many times in a row the same byte may be asked for before the stream gives up.
 const RETRIES: u32 = 3;
 /// The headers every request to the stream host carries besides the client's `User-Agent`.
@@ -67,6 +75,8 @@ pub struct Locator {
 struct Link {
     url: String,
     agent: &'static str,
+    /// The node that stayed silent when its spare answered, which a renewed url steers clear of.
+    silent: Option<String>,
 }
 
 /// What a stream needs to ask the player for a fresh url of the same file.
@@ -88,6 +98,7 @@ impl AudioStream {
                 link: Arc::new(Mutex::new(Link {
                     url: format.url.clone(),
                     agent: format.user_agent,
+                    silent: None,
                 })),
                 total: format.content_length,
                 renewal: None,
@@ -168,7 +179,7 @@ impl AudioStream {
                         return Ok(None);
                     }
                 }
-                Ok(Err(error)) => self.retry(anyhow::Error::new(error))?,
+                Ok(Err(error)) => self.retry(anyhow::Error::new(error.without_url()))?,
                 Err(elapsed) => self.retry(anyhow::Error::new(elapsed))?,
             }
         }
@@ -181,10 +192,10 @@ impl AudioStream {
             None => self.offset + CHUNK - 1,
         };
         let (url, agent) = self.locator.link();
-        let sent = request(&self.http, &url, agent, self.offset, end);
-        let response = tokio::time::timeout(STALL, sent)
-            .await
-            .context("the stream host did not answer")??;
+        let (served, response) = request(&self.http, &url, agent, self.offset, end).await?;
+        if served != url {
+            self.locator.moved(&url, served);
+        }
         self.end = end;
         self.response = Some(response);
         Ok(())
@@ -267,9 +278,23 @@ impl Locator {
             );
         }
         let mut link = self.link.lock().unwrap_or_else(PoisonError::into_inner);
-        link.url.clone_from(&format.url);
+        let silent = link.silent.is_some() && link.silent == node(&format.url);
+        link.url = match silent {
+            true => spare(&format.url).unwrap_or(format.url),
+            false => format.url,
+        };
         link.agent = format.user_agent;
-        Ok(format.url)
+        Ok(link.url.clone())
+    }
+
+    /// Makes `served` the url every holder asks with, after its host answered in place of the
+    /// one in `asked`. A url renewed in the meantime stays.
+    fn moved(&self, asked: &str, served: String) {
+        let mut link = self.link.lock().unwrap_or_else(PoisonError::into_inner);
+        if link.url == asked {
+            link.silent = node(asked);
+            link.url = served;
+        }
     }
 
     /// The url and user agent to ask with now.
@@ -303,8 +328,67 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// Sends one range request and hands back the response once its status says the body follows.
+/// Asks for one range and hands back the response with the url that served it. The host `url`
+/// points at is asked first, and its spare as well once that host fails or stays silent for
+/// `HEDGE`. A refusal is about the url rather than the host, so it is final at once.
 pub(crate) async fn request(
+    http: &reqwest::Client,
+    url: &str,
+    agent: &'static str,
+    start: u64,
+    end: u64,
+) -> Result<(String, reqwest::Response)> {
+    let Some(spare) = spare(url) else {
+        let response = ask(http, url, agent, start, end).await?;
+        return Ok((url.to_string(), response));
+    };
+    let started = Instant::now();
+    let mut first = std::pin::pin!(ask(http, url, agent, start, end));
+    let failed = match tokio::time::timeout(HEDGE, &mut first).await {
+        Ok(Ok(response)) => return Ok((url.to_string(), response)),
+        Ok(Err(error)) if error.is::<Refused>() => return Err(error),
+        Ok(Err(error)) => Some(error),
+        Err(_) => None,
+    };
+    match &failed {
+        Some(error) => log::debug!("player: {error:#}, asking {} instead", host(&spare)),
+        None => log::debug!(
+            "player: {} is silent after {HEDGE:?}, asking {} as well",
+            host(url),
+            host(&spare)
+        ),
+    }
+    let mut second = std::pin::pin!(ask(http, &spare, agent, start, end));
+    let answered = match failed {
+        Some(error) => second.await.map_err(|other| neither(error, other)),
+        None => tokio::select! {
+            answered = &mut first => match answered {
+                Ok(response) => return Ok((url.to_string(), response)),
+                Err(error) if error.is::<Refused>() => return Err(error),
+                Err(error) => second.await.map_err(|other| neither(error, other)),
+            },
+            answered = &mut second => match answered {
+                Ok(response) => Ok(response),
+                Err(other) => match first.await {
+                    Ok(response) => return Ok((url.to_string(), response)),
+                    Err(error) => Err(neither(error, other)),
+                },
+            },
+        },
+    }?;
+    log::debug!(
+        "player: {} serves the stream in place of {}, after {:?}",
+        host(&spare),
+        host(url),
+        started.elapsed()
+    );
+    Ok((spare.clone(), answered))
+}
+
+/// Sends one range request to the host `url` points at and hands back the response once its
+/// status says the body follows. An error names the host and what it was asked for, and never
+/// the url, which is signed.
+async fn ask(
     http: &reqwest::Client,
     url: &str,
     agent: &'static str,
@@ -318,10 +402,215 @@ pub(crate) async fn request(
     for (name, value) in HEADERS {
         sent = sent.header(name, value);
     }
-    let response = sent.send().await.context("cannot reach stream host")?;
+    let response = tokio::time::timeout(STALL, sent.send())
+        .await
+        .with_context(|| format!("{} did not answer", host(url)))?
+        .map_err(|error| {
+            let stage = match error.is_connect() {
+                true => "connect to",
+                false => "get an answer from",
+            };
+            anyhow::Error::new(error.without_url()).context(format!("cannot {stage} {}", host(url)))
+        })?;
     let status = response.status();
     if !status.is_success() {
         bail!(Refused(status));
     }
     Ok(response)
+}
+
+/// The error for a range neither host served. A refusal by the spare host leads, since a fresh
+/// url may still get past it.
+fn neither(first: anyhow::Error, spare: anyhow::Error) -> anyhow::Error {
+    match spare.is::<Refused>() {
+        true => spare.context(format!("{first:#}, and the spare host refused")),
+        false => first.context(format!("neither stream host answered ({spare:#})")),
+    }
+}
+
+/// `url` at the other host that keeps the same file. `mn` lists the nodes that have it and
+/// `fvip` is the number of the server to ask at a node other than the first, which is how the
+/// web player finds its way around a host it cannot reach. `None` when no other node is named.
+fn spare(url: &str) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    let (server, rest) = parsed.host_str()?.split_once("---")?;
+    let (node, domain) = rest.split_once('.')?;
+    let listed = param(&parsed, "mn")?;
+    let other = listed
+        .split(',')
+        .find(|other| !other.is_empty() && *other != node)?;
+    let server = match param(&parsed, "fvip") {
+        Some(number) => {
+            let kind = server.trim_end_matches(|digit: char| digit.is_ascii_digit());
+            format!("{kind}{number}")
+        }
+        None => server.to_string(),
+    };
+    let host = format!("{server}---{other}.{domain}");
+    parsed.set_host(Some(&host)).ok()?;
+    Some(parsed.into())
+}
+
+/// The node `url` points at, the part of its host that `mn` lists.
+fn node(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let (_, rest) = parsed.host_str()?.split_once("---")?;
+    Some(rest.split_once('.')?.0.to_string())
+}
+
+/// The host of `url` for the log, which must not carry the signed rest of it.
+fn host(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_else(|| "the stream host".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    const NEAR: &str = "rr4---sn-near.googlevideo.com";
+    const SPARE: &str = "rr2---sn-spare.googlevideo.com";
+
+    /// How the mocked host nearest to the listener takes a request.
+    #[derive(Clone, Copy)]
+    enum Near {
+        Silent,
+        Refusing,
+        Late(Duration),
+    }
+
+    /// Both stream hosts on one local port, told apart by the `Host` header. The spare one
+    /// always serves and counts what it was asked.
+    async fn hosts(near: Near) -> (reqwest::Client, String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let count = count.clone();
+                tokio::spawn(async move {
+                    let mut head = vec![0; 4096];
+                    let read = socket.read(&mut head).await.unwrap_or_default();
+                    let head = String::from_utf8_lossy(&head[..read]).into_owned();
+                    let mut status = "206 Partial Content";
+                    match (head.contains(SPARE), near) {
+                        (true, _) => {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                        (false, Near::Silent) => std::future::pending().await,
+                        (false, Near::Refusing) => status = "403 Forbidden",
+                        (false, Near::Late(wait)) => tokio::time::sleep(wait).await,
+                    }
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
+                    );
+                    socket.write_all(answer.as_bytes()).await.ok();
+                });
+            }
+        });
+        (client(address), signed(address.port()), asked)
+    }
+
+    fn client(address: std::net::SocketAddr) -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .resolve(NEAR, address)
+            .resolve(SPARE, address)
+            .build()
+            .unwrap()
+    }
+
+    fn signed(port: u16) -> String {
+        format!("http://{NEAR}:{port}/videoplayback?mn=sn-near%2Csn-spare&fvip=2&sig=SECRET")
+    }
+
+    fn format(url: String) -> AudioFormat {
+        AudioFormat {
+            itag: 141,
+            url,
+            mime: "audio/mp4".into(),
+            codec: "mp4a.40.2".into(),
+            bitrate: 256_000,
+            duration: None,
+            content_length: Some(4),
+            loudness_db: None,
+            user_agent: "test",
+        }
+    }
+
+    #[test]
+    fn finds_the_spare_host() {
+        let url = "https://rr4---sn-a.googlevideo.com/videoplayback?mn=sn-a%2Csn-b&fvip=2&sig=x%3D";
+        let other =
+            "https://rr2---sn-b.googlevideo.com/videoplayback?mn=sn-a%2Csn-b&fvip=2&sig=x%3D";
+        assert_eq!(spare(url).as_deref(), Some(other));
+        assert_eq!(node(&spare(other).unwrap()).as_deref(), Some("sn-a"));
+        for lone in [
+            "https://rr4---sn-a.googlevideo.com/videoplayback?mn=sn-a&fvip=2",
+            "https://rr4---sn-a.googlevideo.com/videoplayback",
+            "https://example.com/videoplayback?mn=sn-a%2Csn-b&fvip=2",
+        ] {
+            assert_eq!(spare(lone), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_host_gives_way_to_the_spare() {
+        let (http, url, asked) = hosts(Near::Silent).await;
+        let started = Instant::now();
+        let mut stream = AudioStream::open(http, &format(url)).await.unwrap();
+        assert!(started.elapsed() < STALL / 2);
+        assert_eq!(stream.chunk().await.unwrap().as_deref(), Some(&b"abcd"[..]));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // A second download started from the locator goes straight to the host that answered.
+        assert_eq!(host(&stream.locator().request().0), SPARE);
+        assert_eq!(
+            stream.locator().link.lock().unwrap().silent.as_deref(),
+            Some("sn-near")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_final_without_the_spare() {
+        let (http, url, asked) = hosts(Near::Refusing).await;
+        let refused = AudioStream::open(http, &format(url)).await.err().unwrap();
+        assert!(refused.is::<Refused>());
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_within_the_hedge_keeps_the_host() {
+        let (http, url, asked) = hosts(Near::Late(HEDGE / 4)).await;
+        let stream = AudioStream::open(http, &format(url)).await.unwrap();
+        assert_eq!(host(&stream.locator().request().0), NEAR);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_error_names_the_hosts_and_not_the_signed_url() {
+        let closed = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let url = signed(closed.port());
+        let error = AudioStream::open(client(closed), &format(url))
+            .await
+            .err()
+            .unwrap();
+        let told = format!("{error:#}");
+        assert!(told.contains(NEAR) && told.contains(SPARE), "{told}");
+        assert!(told.contains("cannot connect to"), "{told}");
+        assert!(
+            !told.contains("SECRET") && !told.contains("videoplayback"),
+            "{told}"
+        );
+    }
 }

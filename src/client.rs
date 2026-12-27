@@ -35,6 +35,9 @@ const PLAYER_RECHECK: Duration = Duration::from_secs(10 * 60);
 /// none. A solver kept in the cache starts in under a second, and preprocessing a new player
 /// script takes far longer than a listener waits for a track.
 const SOLVER_WAIT: Duration = Duration::from_secs(3);
+/// How long a guest or stream request may take to connect. It is shorter than the wait for an
+/// answer, so a host out of reach reads as that in the log and not as a slow one.
+const CONNECT: Duration = Duration::from_secs(5);
 /// The url a pasted cookie is stored against. A `youtube.com` domain cookie stored here
 /// also matches `www.youtube.com`.
 const COOKIE_ORIGIN: &str = "https://music.youtube.com/";
@@ -166,7 +169,10 @@ impl YtMusic {
 
     pub fn anonymous() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .connect_timeout(CONNECT)
+                .build()
+                .expect("reqwest client"),
             visitor: RwLock::new(None),
             solver: Arc::new(RwLock::new(Deobf::Idle)),
             player_cache: None,
