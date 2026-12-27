@@ -190,8 +190,12 @@ impl YtMusic {
             "profile: activeAccountHeaderRenderer holds {}",
             fields(account)
         );
-        Ok(profile(account))
+        Ok(Profile {
+            channel: own_channel(&response),
+            ..profile(account)
+        })
     }
+
     pub async fn identities(&self) -> Result<Vec<Identity>> {
         let response = self
             .execute(
@@ -267,7 +271,18 @@ fn profile(node: &Value) -> Profile {
         name,
         email,
         thumbnails: parse::thumbnails(node),
+        channel: None,
     }
+}
+
+/// The channel an account menu links to as the account's own. An account without a channel has a
+/// link that makes one in its place, which browses nowhere.
+fn own_channel(menu: &Value) -> Option<String> {
+    parse::find_renderers(menu, "compactLinkRenderer")
+        .into_iter()
+        .filter_map(parse::browse_id)
+        .find(|id| id.starts_with("UC"))
+        .map(str::to_string)
 }
 
 fn page_id(item: &Value) -> Option<String> {
@@ -298,4 +313,35 @@ fn grid_continuation(response: &Value) -> Option<String> {
         .into_iter()
         .chain(parse::find_renderers(response, "gridContinuation"))
         .find_map(parse::shelf_continuation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn menu(first: Value) -> Value {
+        let history = json!({ "compactLinkRenderer": {
+            "icon": { "iconType": "WATCH_HISTORY" },
+            "navigationEndpoint": { "browseEndpoint": { "browseId": "FEmusic_history" } }
+        } });
+        json!({ "sections": [
+            { "multiPageMenuSectionRenderer": { "items": [first] } },
+            { "multiPageMenuSectionRenderer": { "items": [history] } }
+        ] })
+    }
+
+    #[test]
+    fn the_account_menu_names_the_own_channel_only_once_there_is_one() {
+        let own = menu(json!({ "compactLinkRenderer": {
+            "icon": { "iconType": "ACCOUNT_BOX" },
+            "navigationEndpoint": { "browseEndpoint": { "browseId": "UCown" } }
+        } }));
+        let none = menu(json!({ "compactLinkRenderer": {
+            "icon": { "iconType": "ACCOUNT_BOX" },
+            "navigationEndpoint": { "signalNavigationEndpoint": { "signal": "CREATE_CHANNEL" } }
+        } }));
+
+        assert_eq!(own_channel(&own).as_deref(), Some("UCown"));
+        assert_eq!(own_channel(&none), None);
+    }
 }

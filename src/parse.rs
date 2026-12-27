@@ -371,10 +371,7 @@ pub fn two_row_playlist(item: &Value) -> Option<Playlist> {
     let title = renderer.run_text(&["title"])?;
     let subtitle_runs = renderer.runs(&["subtitle"]);
     let owned = has_icon(renderer, "DELETE");
-    let author = match owned {
-        true => None,
-        false => plain_author(subtitle_runs).map(str::to_string),
-    };
+    let (author, author_id) = author(subtitle_runs, owned);
     let track_count = subtitle_runs
         .iter()
         .filter_map(|run| run.str_at(&["text"]))
@@ -383,6 +380,7 @@ pub fn two_row_playlist(item: &Value) -> Option<Playlist> {
         id: browse_id.trim_start_matches("VL").to_string(),
         title,
         author,
+        author_id,
         owned,
         public: privacy(renderer),
         track_count,
@@ -402,16 +400,12 @@ pub fn list_item_playlist(item: &Value) -> Option<Playlist> {
     let title = columns.first()?.run_text(&["text"])?;
     let runs = subtitle_column(&columns);
     let owned = has_icon(renderer, "DELETE");
-    let author = match owned {
-        true => None,
-        false => channel_author(runs)
-            .or_else(|| plain_author(runs))
-            .map(str::to_string),
-    };
+    let (author, author_id) = author(runs, owned);
     Some(Playlist {
         id: browse_id.trim_start_matches("VL").to_string(),
         title,
         author,
+        author_id,
         owned,
         public: privacy(renderer),
         track_count: runs
@@ -488,7 +482,7 @@ fn page_type(renderer: &Value) -> Option<&str> {
     ])
 }
 
-fn browse_id(renderer: &Value) -> Option<&str> {
+pub(crate) fn browse_id(renderer: &Value) -> Option<&str> {
     renderer.str_at(&["navigationEndpoint", "browseEndpoint", "browseId"])
 }
 
@@ -525,11 +519,43 @@ fn subtitle_artists(runs: &[Value]) -> Vec<ArtistRef> {
         .collect()
 }
 
-fn channel_author(runs: &[Value]) -> Option<&str> {
-    runs.iter().find_map(|run| match run_browse_id(run) {
-        Some(id) if id.starts_with("UC") => run.str_at(&["text"]),
-        _ => None,
+/// Who made a playlist and the channel they go by, read off the line under its title. A playlist
+/// of the listener's own names nobody, and a name that links nowhere has no channel.
+fn author(runs: &[Value], owned: bool) -> (Option<String>, Option<String>) {
+    if owned {
+        return (None, None);
+    }
+    match linked_author(runs) {
+        Some((name, id)) => (Some(name), Some(id)),
+        None => (plain_author(runs).map(str::to_string), None),
+    }
+}
+
+/// The first name among `runs` that links to a channel, and that channel.
+pub(crate) fn linked_author(runs: &[Value]) -> Option<(String, String)> {
+    runs.iter().find_map(|run| {
+        let id = run_browse_id(run).filter(|id| id.starts_with("UC"))?;
+        Some((run.str_at(&["text"])?.to_string(), id.to_string()))
     })
+}
+
+/// Who a playlist's page credits beside the stack of avatars in its `header`, with their channel
+/// when the stack leads to one.
+pub(crate) fn stacked_author(header: &Value) -> Option<(String, Option<String>)> {
+    let stack = header.at(&["facepile", "avatarStackViewModel"])?;
+    let name = stack.str_at(&["text", "content"])?.to_string();
+    let id = stack
+        .str_at(&[
+            "rendererContext",
+            "commandContext",
+            "onTap",
+            "innertubeCommand",
+            "browseEndpoint",
+            "browseId",
+        ])
+        .filter(|id| id.starts_with("UC"))
+        .map(str::to_string);
+    Some((name, id))
 }
 
 fn plain_author(runs: &[Value]) -> Option<&str> {
@@ -625,6 +651,65 @@ mod tests {
         assert_eq!(album.kind, AlbumKind::Album);
         assert_eq!(album.year, Some(2019));
         assert_eq!(album.artists[0].name, "Artist");
+    }
+
+    #[test]
+    fn a_playlist_names_the_channel_of_its_author() {
+        let page = |id: &str, kind: &str| {
+            json!({ "browseEndpoint": {
+                "browseId": id,
+                "browseEndpointContextSupportedConfigs": {
+                    "browseEndpointContextMusicConfig": { "pageType": kind }
+                }
+            } })
+        };
+        let playlist = |runs: Value| {
+            list_item_playlist(&json!({
+                "navigationEndpoint": page("VLPL1", PLAYLIST_PAGE),
+                "flexColumns": [
+                    { "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "Mixtape" }] }
+                    } },
+                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": runs } } }
+                ]
+            }))
+            .unwrap()
+        };
+
+        let person = playlist(json!([
+            { "text": "Someone", "navigationEndpoint": page("UCsomeone", CHANNEL_PAGE) },
+            { "text": " • " },
+            { "text": "33K views" }
+        ]));
+        assert_eq!(person.author.as_deref(), Some("Someone"));
+        assert_eq!(person.author_id.as_deref(), Some("UCsomeone"));
+
+        let service = playlist(json!([
+            { "text": "YouTube Music" }, { "text": " • " }, { "text": "50 songs" }
+        ]));
+        assert_eq!(service.author.as_deref(), Some("YouTube Music"));
+        assert_eq!(service.author_id, None);
+    }
+
+    #[test]
+    fn a_playlist_page_credits_the_channel_beside_its_avatars() {
+        let header = json!({ "facepile": { "avatarStackViewModel": {
+            "text": { "content": "Someone" },
+            "rendererContext": { "commandContext": { "onTap": { "innertubeCommand": {
+                "browseEndpoint": { "browseId": "UCsomeone" }
+            } } } }
+        } } });
+        assert_eq!(
+            stacked_author(&header),
+            Some(("Someone".to_string(), Some("UCsomeone".to_string())))
+        );
+        let service = json!({ "facepile": { "avatarStackViewModel": {
+            "text": { "content": "YouTube Music" }
+        } } });
+        assert_eq!(
+            stacked_author(&service),
+            Some(("YouTube Music".to_string(), None))
+        );
     }
 
     #[test]
