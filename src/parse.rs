@@ -326,6 +326,7 @@ pub fn two_row_album(item: &Value) -> Option<Album> {
         kind,
         year,
         track_count: None,
+        explicit: explicit(renderer),
         thumbnails: thumbnails(renderer),
     })
 }
@@ -350,6 +351,7 @@ pub fn list_item_album(item: &Value) -> Option<Album> {
         kind: texts().find_map(album_kind).unwrap_or(AlbumKind::Album),
         year: texts().find_map(parse_year),
         track_count: None,
+        explicit: explicit(renderer),
         thumbnails: thumbnails(renderer),
     })
 }

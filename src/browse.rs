@@ -93,6 +93,7 @@ impl YtMusic {
                 kind,
                 year,
                 track_count: track_count.or(Some(tracks.len() as u32)),
+                explicit: parse::explicit(header),
                 thumbnails,
             },
             description,
