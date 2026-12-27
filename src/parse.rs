@@ -146,6 +146,8 @@ pub fn list_item_track(item: &Value) -> Option<Track> {
                 column
                     .runs(&["text"])
                     .iter()
+                    // a run that leads to a page is the album's title
+                    .filter(|run| run.at(&["navigationEndpoint"]).is_none())
                     .filter_map(|run| run.str_at(&["text"]))
                     .rev()
                     .find(|text| {
