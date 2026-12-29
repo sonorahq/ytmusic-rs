@@ -109,7 +109,7 @@ impl PoTokens {
         let token = match minted {
             Ok(token) => token?,
             Err(_) => {
-                log::warn!("potoken: the minter did not answer for {binding} in {PATIENCE:?}");
+                log::warn!("potoken: the minter did not answer in {PATIENCE:?}");
                 return None;
             }
         };
