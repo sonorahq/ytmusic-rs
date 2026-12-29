@@ -163,12 +163,15 @@ impl AudioStream {
                 }
                 Ok(Ok(None)) => {
                     self.response = None;
-                    // Without a length, a range that ended early is the end of the file.
-                    if self.locator.total.is_none() && self.offset <= self.end {
-                        return Ok(None);
+                    if self.offset <= self.end {
+                        // Without a length, a range that ended early is the end of the file.
+                        if self.locator.total.is_none() {
+                            return Ok(None);
+                        }
+                        self.retry(anyhow::anyhow!("the range ended early"))?;
                     }
                 }
-                Ok(Err(error)) => self.retry(anyhow::Error::new(error))?,
+                Ok(Err(error)) => self.retry(anyhow::Error::new(error.without_url()))?,
                 Err(elapsed) => self.retry(anyhow::Error::new(elapsed))?,
             }
         }
@@ -318,10 +321,69 @@ pub(crate) async fn request(
     for (name, value) in HEADERS {
         sent = sent.header(name, value);
     }
-    let response = sent.send().await.context("cannot reach stream host")?;
+    let response = sent
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("cannot reach stream host")?;
     let status = response.status();
     if !status.is_success() {
         bail!(Refused(status));
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+
+    /// A stream over a local host that gives every request the same `answer`.
+    async fn served(answer: &'static str) -> Result<AudioStream> {
+        let host = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = host.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = host.accept().await {
+                let _ = socket.read(&mut [0; 4096]).await;
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        let format = AudioFormat {
+            itag: 140,
+            url: format!("http://127.0.0.1:{port}/videoplayback?ip=203.0.113.7"),
+            mime: "audio/mp4".into(),
+            codec: "mp4a.40.2".into(),
+            bitrate: 128_000,
+            duration: None,
+            content_length: Some(8),
+            loudness_db: None,
+            user_agent: "test",
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        AudioStream::open(http, &format).await
+    }
+
+    #[tokio::test]
+    async fn a_host_that_sends_nothing_ends_the_stream() {
+        let empty =
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let mut stream = served(empty).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.chunk()).await;
+        assert!(read.expect("the stream gives up").is_err());
+    }
+
+    #[tokio::test]
+    async fn errors_leave_the_signed_url_out() {
+        let broken =
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcd";
+        let mut stream = served(broken).await.unwrap();
+        assert_eq!(stream.chunk().await.unwrap().as_deref(), Some(&b"abcd"[..]));
+        let unanswered = served("").await.err().expect("no answer is an error");
+        let told = format!("{unanswered:#}");
+        assert!(
+            told.contains("cannot reach") && !told.contains("203.0.113.7"),
+            "{told}"
+        );
+    }
 }

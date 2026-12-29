@@ -43,10 +43,10 @@ impl ResolveCache {
         };
         let entries = self.entries.read().await;
         if let Ok(data) = serde_json::to_vec(&*entries) {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            // It names songs the listener keeps, so other accounts of the computer may not read it.
+            if let Err(error) = crate::client::write_private(path, &data) {
+                log::warn!("ytmusic: cannot keep the resolved songs: {error:#}");
             }
-            let _ = std::fs::write(path, data);
         }
     }
 }

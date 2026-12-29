@@ -1,9 +1,12 @@
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use regex_lite::Regex;
 use serde_json::Value;
+
+use crate::answer;
 
 const PRELUDE: &str = include_str!("../assets/js/prelude.js");
 const MERIYAH: &str = include_str!("../assets/js/meriyah.js");
@@ -18,6 +21,13 @@ const VARIANT: &str = "tv-player-ias.vflset/tv-player-ias.js";
 const JS_STACK: usize = 16 * 1024 * 1024;
 const OS_STACK: usize = 64 * 1024 * 1024;
 const MEMORY: usize = 512 * 1024 * 1024;
+/// How long a player script may take to become a solver, which is seconds even on a slow machine.
+const PREPARE: Duration = Duration::from_secs(180);
+/// How long one challenge may take. A solver answers in milliseconds.
+const SOLVE: Duration = Duration::from_secs(10);
+/// How much longer a caller waits for the thread. Some of the engine's own builtins, such as
+/// `JSON.stringify` on deeply nested arrays, cannot be stopped halfway.
+const GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 pub struct Script {
@@ -83,9 +93,32 @@ struct Job {
     reply: tokio::sync::oneshot::Sender<Result<Solved>>,
 }
 
+/// When the script has to be done with what it is running. The engine asks and stops the script
+/// once it has passed.
+#[derive(Clone)]
+struct Deadline(Arc<Mutex<Instant>>);
+
+impl Deadline {
+    fn within(limit: Duration) -> Self {
+        Self(Arc::new(Mutex::new(Instant::now() + limit)))
+    }
+
+    /// Gives the script `limit` from now.
+    fn renew(&self, limit: Duration) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now() + limit;
+    }
+
+    fn passed(&self) -> bool {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) < Instant::now()
+    }
+}
+
+/// A solver for one player script, on a thread of its own. Dropping it ends the thread.
 pub struct Solver {
     id: String,
     sts: u32,
+    /// How long one challenge may take.
+    limit: Duration,
     jobs: tokio::sync::mpsc::UnboundedSender<Job>,
 }
 
@@ -98,7 +131,19 @@ impl Solver {
         self.sts
     }
 
+    /// Starts a solver over `script` and blocks until it is ready. A script that takes longer than
+    /// [`PREPARE`] fails with [`Unreadable`] like one that cannot be read, but the cache does not
+    /// remember it, since the machine may have been busy.
     pub fn start(script: Script, cache: Option<PathBuf>) -> Result<Self> {
+        Self::start_within(script, cache, PREPARE, SOLVE)
+    }
+
+    fn start_within(
+        script: Script,
+        cache: Option<PathBuf>,
+        prepare: Duration,
+        solve: Duration,
+    ) -> Result<Self> {
         let (jobs, queue) = tokio::sync::mpsc::unbounded_channel::<Job>();
         let (ready, started) = mpsc::channel::<Result<()>>();
         let id = script.id.clone();
@@ -106,14 +151,28 @@ impl Solver {
         std::thread::Builder::new()
             .name(format!("ytmusic-deobf-{id}"))
             .stack_size(OS_STACK)
-            .spawn(move || serve(script, cache, queue, ready))
+            .spawn(move || serve(script, cache, queue, ready, prepare, solve))
             .context("cannot start the deobfuscator thread")?;
-        started
-            .recv()
-            .context("the deobfuscator thread died while starting")??;
-        Ok(Self { id, sts, jobs })
+        match started.recv_timeout(prepare + GRACE) {
+            Ok(ready) => ready?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let reason = format!("it took longer than {prepare:?}");
+                return Err(Unreadable { id, reason }.into());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                bail!("the deobfuscator thread died while starting")
+            }
+        }
+        Ok(Self {
+            id,
+            sts,
+            limit: solve,
+            jobs,
+        })
     }
 
+    /// The answers to a signature and an n parameter, each only when it is asked for. Fails when
+    /// the script takes longer than it may.
     pub async fn solve(&self, sig: Option<&str>, n: Option<&str>) -> Result<Solved> {
         if sig.is_none() && n.is_none() {
             return Ok(Solved::default());
@@ -126,8 +185,9 @@ impl Solver {
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("the deobfuscator is gone"))?;
-        answer
+        tokio::time::timeout(self.limit + GRACE, answer)
             .await
+            .context("the deobfuscator does not answer")?
             .context("the deobfuscator dropped the request")?
     }
 }
@@ -137,8 +197,11 @@ fn serve(
     cache: Option<PathBuf>,
     mut queue: tokio::sync::mpsc::UnboundedReceiver<Job>,
     ready: mpsc::Sender<Result<()>>,
+    limit: Duration,
+    solve: Duration,
 ) {
-    let prepared = prepare(&script, cache.as_deref());
+    let deadline = Deadline::within(limit);
+    let prepared = prepare(&script, cache.as_deref(), &deadline);
     drop(script);
     release();
     let context = match prepared {
@@ -154,14 +217,20 @@ fn serve(
         }
     };
     while let Some(job) = queue.blocking_recv() {
-        let answered = answer(&context, job.sig.as_deref(), job.n.as_deref());
+        deadline.renew(solve);
+        let answered = run(&context, job.sig.as_deref(), job.n.as_deref());
         let _ = job.reply.send(answered);
     }
 }
 
 /// Builds the runtime that answers challenges for `script`. A script that does not yield a
-/// solver fails with [`Unreadable`], and the cache remembers that for the next start.
-fn prepare(script: &Script, cache: Option<&Path>) -> Result<rquickjs::Context> {
+/// solver fails with [`Unreadable`], and the cache remembers that for the next start unless it
+/// was `deadline` that stopped it.
+fn prepare(
+    script: &Script,
+    cache: Option<&Path>,
+    deadline: &Deadline,
+) -> Result<rquickjs::Context> {
     match script.prepared {
         true => log::debug!("deobf: starting a quickjs runtime for the cached solver"),
         false => log::debug!(
@@ -172,6 +241,8 @@ fn prepare(script: &Script, cache: Option<&Path>) -> Result<rquickjs::Context> {
     let runtime = rquickjs::Runtime::new().context("cannot start the js runtime")?;
     runtime.set_max_stack_size(JS_STACK);
     runtime.set_memory_limit(MEMORY);
+    let clock = deadline.clone();
+    runtime.set_interrupt_handler(Some(Box::new(move || clock.passed())));
     let context = rquickjs::Context::full(&runtime).context("cannot build the js context")?;
     let installed = context.with(|ctx| {
         let sources = match script.prepared {
@@ -216,7 +287,9 @@ fn prepare(script: &Script, cache: Option<&Path>) -> Result<rquickjs::Context> {
     });
     if let Err(error) = installed {
         let reason = format!("{error:#}");
-        keep(cache, script, "", Some(&reason));
+        if !deadline.passed() {
+            keep(cache, script, "", Some(&reason));
+        }
         return Err(Unreadable {
             id: script.id.clone(),
             reason,
@@ -311,7 +384,7 @@ if (!__solvers.sig && !__solvers.n) {
 }
 "#;
 
-fn answer(context: &rquickjs::Context, sig: Option<&str>, n: Option<&str>) -> Result<Solved> {
+fn run(context: &rquickjs::Context, sig: Option<&str>, n: Option<&str>) -> Result<Solved> {
     let output: String = context.with(|ctx| {
         ctx.globals()
             .set("__sig", sig)
@@ -400,8 +473,7 @@ async fn download(http: &reqwest::Client, id: String) -> Result<Script> {
     if !response.status().is_success() {
         bail!("player script {id} returned status {}", response.status());
     }
-    let code = response
-        .text()
+    let code = answer::text(response)
         .await
         .context("cannot read the player script")?;
     let sts = signature_timestamp(&code)
@@ -416,12 +488,12 @@ async fn download(http: &reqwest::Client, id: String) -> Result<Script> {
 }
 
 async fn player_id(http: &reqwest::Client) -> Result<String> {
-    let body = http
+    let response = http
         .get(IFRAME_URL)
         .send()
         .await
-        .context("cannot reach the iframe api")?
-        .text()
+        .context("cannot reach the iframe api")?;
+    let body = answer::text(response)
         .await
         .context("cannot read the iframe api")?;
     let pattern = Regex::new(r"player\\?/([0-9a-fA-F]{8})\\?/").expect("valid pattern");
@@ -625,6 +697,32 @@ mod tests {
                 .is_some_and(|reason| reason.contains("unexpected structure"))
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn an_endless_script_gives_the_thread_back() {
+        let endless = |looping: &str| Script {
+            code: FAKE_PLAYER.replace("xform() {", looping),
+            ..fake()
+        };
+        let in_n = endless(r#"xform() { while (this.params.get("n") === "stuck") {}"#);
+        let solver = Solver::start_within(in_n, None, PREPARE, Duration::from_millis(200))
+            .expect("the script yields a solver");
+        assert!(solver.solve(None, Some("stuck")).await.is_err());
+        let solved = solver.solve(None, Some("xy")).await.expect("solves again");
+        assert_eq!(solved.n.as_deref(), Some("XY"));
+
+        let folder = tempfile::tempdir().expect("a folder");
+        let cache = folder.path().join("player.json");
+        let at_start = Script {
+            code: "(function() { var a = (function() { for (;;) {} })(); }).call(this);".into(),
+            ..fake()
+        };
+        let limit = Duration::from_millis(500);
+        let started = Solver::start_within(at_start, Some(cache.clone()), limit, limit);
+        let error = started.err().expect("an endless start fails");
+        assert!(error.is::<Unreadable>());
+        assert!(!cache.exists(), "a slow start is not remembered");
     }
 
     async fn live(id: &str) -> Solver {

@@ -1,15 +1,16 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use reqwest::header::SET_COOKIE;
 use reqwest_cookie_store::{CookieStore, CookieStoreMutex, RawCookie};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
+use crate::answer;
 use crate::context::Client;
 
 const API_BASE: &str = "https://www.youtube.com/youtubei/v1/";
@@ -35,6 +36,10 @@ const PLAYER_RECHECK: Duration = Duration::from_secs(10 * 60);
 /// none. A solver kept in the cache starts in under a second, and preprocessing a new player
 /// script takes far longer than a listener waits for a track.
 const SOLVER_WAIT: Duration = Duration::from_secs(3);
+/// How long a host may stay silent before a request fails, the time to send a thumbnail over a slow
+/// network included. A start of the solver runs on its own and holds up every later one, so a
+/// request in it must not wait forever.
+const SILENCE: Duration = Duration::from_secs(60);
 /// The url a pasted cookie is stored against. A `youtube.com` domain cookie stored here
 /// also matches `www.youtube.com`.
 const COOKIE_ORIGIN: &str = "https://music.youtube.com/";
@@ -143,6 +148,9 @@ struct Authed {
     http: reqwest::Client,
     cookies: Arc<CookieStoreMutex>,
     file: Option<PathBuf>,
+    /// The SAPISID that `file` held when this client last read or wrote it, and nothing before
+    /// that.
+    kept: Mutex<Option<String>>,
 }
 
 impl YtMusic {
@@ -150,7 +158,7 @@ impl YtMusic {
     /// `;`. The caller removes anything else first.
     pub fn with_cookies(cookies: impl Into<String>) -> Self {
         let store = Arc::new(CookieStoreMutex::new(seed(&cookies.into())));
-        let http = reqwest::Client::builder()
+        let http = builder()
             .cookie_provider(store.clone())
             .build()
             .expect("reqwest client");
@@ -159,6 +167,7 @@ impl YtMusic {
                 http,
                 cookies: store,
                 file: None,
+                kept: Mutex::new(None),
             }),
             ..Self::anonymous()
         }
@@ -166,7 +175,7 @@ impl YtMusic {
 
     pub fn anonymous() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: builder().build().expect("reqwest client"),
             visitor: RwLock::new(None),
             solver: Arc::new(RwLock::new(Deobf::Idle)),
             player_cache: None,
@@ -211,12 +220,14 @@ impl YtMusic {
     }
 
     /// Saves the signed-in cookies to `path`. An existing file replaces the pasted cookies,
-    /// and every cookie Google sets afterwards is written back. Does nothing for a guest.
+    /// and every cookie Google sets afterwards is written back, until the file is deleted or
+    /// another session takes it over. Does nothing for a guest.
     pub fn persist_cookies(mut self, path: PathBuf) -> Self {
         let Some(authed) = self.authed.as_mut() else {
             return self;
         };
         if let Some(loaded) = load(&path) {
+            authed.kept = Mutex::new(Some(sapisid(&loaded).unwrap_or_default()));
             *authed.store() = loaded;
         }
         authed.file = Some(path);
@@ -305,8 +316,7 @@ impl YtMusic {
         {
             authed.save();
         }
-        let body = response
-            .bytes()
+        let body = answer::bytes(response)
             .await
             .with_context(|| format!("cannot read {endpoint} response"))?;
         log::debug!(
@@ -352,6 +362,7 @@ impl YtMusic {
             .as_music_page(authed, authed.http.get(url))?
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot reach the tracking url")?;
         let status = response.status();
         if response.headers().contains_key(SET_COOKIE) {
@@ -432,6 +443,7 @@ impl YtMusic {
                 format!("{THUMBNAIL_UPLOAD}?upload_id={id}&upload_protocol=resumable")
             }
         };
+        ensure!(googles(&target), "the upload names a target outside google");
 
         let sent = signed(authed.http.post(&target))?
             .header("X-Goog-Upload-Command", "upload, finalize")
@@ -439,13 +451,13 @@ impl YtMusic {
             .body(image)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("cannot send the thumbnail")?;
         let status = sent.status();
         if sent.headers().contains_key(SET_COOKIE) {
             authed.save();
         }
-        let body = sent
-            .bytes()
+        let body = answer::bytes(sent)
             .await
             .context("cannot read the thumbnail upload response")?;
         if !status.is_success() {
@@ -666,13 +678,13 @@ impl YtMusic {
 }
 
 async fn fetch_visitor(http: &reqwest::Client) -> Result<String> {
-    let body = http
+    let response = http
         .get(VISITOR_URL)
         .header("User-Agent", Client::VisionOs.user_agent())
         .send()
         .await
-        .context("cannot reach the visitor endpoint")?
-        .text()
+        .context("cannot reach the visitor endpoint")?;
+    let body = answer::text(response)
         .await
         .context("cannot read the visitor response")?;
     let issued = regex_lite::Regex::new(r#""(Cg[A-Za-z0-9%_+=-]{20,})""#)?
@@ -692,15 +704,15 @@ async fn fetch_data_sync_id(api: &YtMusic) -> Result<String> {
         .authed
         .as_ref()
         .context("the session is not signed in")?;
-    let body = authed
+    let response = authed
         .http
         .get(HOME_URL)
         .header("User-Agent", Client::Music.user_agent())
         .header("Accept-Language", "en-US,en;q=0.9")
         .send()
         .await
-        .context("cannot reach the home page")?
-        .text()
+        .context("cannot reach the home page")?;
+    let body = answer::text(response)
         .await
         .context("cannot read the home page")?;
     regex_lite::Regex::new(r#""DATASYNC_ID"\s*:\s*"([^"]+)""#)?
@@ -714,14 +726,14 @@ async fn fetch_data_sync_id(api: &YtMusic) -> Result<String> {
 /// in when the session is, since an experiment can be on for one account and off for another.
 async fn fetch_content_bound(api: &YtMusic) -> Result<bool> {
     let http = api.authed.as_ref().map_or(&api.http, |authed| &authed.http);
-    let body = http
+    let response = http
         .get(MUSIC_URL)
         .header("User-Agent", Client::Music.user_agent())
         .header("Accept-Language", "en-US,en;q=0.9")
         .send()
         .await
-        .context("cannot reach the music page")?
-        .text()
+        .context("cannot reach the music page")?;
+    let body = answer::text(response)
         .await
         .context("cannot read the music page")?;
     content_bound(&body)
@@ -782,19 +794,26 @@ impl Authed {
     }
 
     /// Serializes and replaces the cookie file under one lock so older snapshots cannot finish last.
-    /// Failures are logged and leave the cookies in memory.
+    /// Failures are logged and leave the cookies in memory. A request that ends after a sign-out
+    /// writes nothing, since the file is gone by then or belongs to the next account.
     fn save(&self) {
         let Some(path) = &self.file else {
             return;
         };
         let store = self.store();
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.as_deref().is_some_and(|kept| !holds(path, kept)) {
+            log::debug!("ytmusic: the cookie file is no longer this session's, leaving it");
+            return;
+        }
         let mut body = Vec::new();
         if let Err(error) = cookie_store::serde::json::save(&store, &mut body) {
             log::warn!("ytmusic: cannot encode the cookies: {error}");
             return;
         }
-        if let Err(error) = write_private(path, &body) {
-            log::warn!("ytmusic: cannot save the cookies: {error:#}");
+        match write_private(path, &body) {
+            Ok(()) => *kept = Some(sapisid(&store).unwrap_or_default()),
+            Err(error) => log::warn!("ytmusic: cannot save the cookies: {error:#}"),
         }
     }
 }
@@ -840,6 +859,33 @@ fn origin() -> reqwest::Url {
     reqwest::Url::parse(COOKIE_ORIGIN).expect("a valid origin")
 }
 
+/// What both http clients share. Neither asks or follows a redirect to anything but https, since
+/// the player script from here is run and the cookies sign in.
+fn builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .https_only(true)
+        .read_timeout(SILENCE)
+}
+
+/// Whether the account's authorization may go to `url`.
+fn googles(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.host_str().is_some_and(|host| {
+            [".youtube.com", ".google.com", ".googleapis.com"]
+                .iter()
+                .any(|domain| host.ends_with(domain))
+        })
+}
+
+/// Whether the cookie file at `path` still belongs to the session whose SAPISID is `kept`. A file
+/// that does not read counts, so the session can replace it.
+fn holds(path: &Path, kept: &str) -> bool {
+    path.exists() && load(path).is_none_or(|stored| sapisid(&stored).unwrap_or_default() == kept)
+}
+
 fn load(path: &Path) -> Option<CookieStore> {
     let file = std::fs::File::open(path).ok()?;
     match cookie_store::serde::json::load(std::io::BufReader::new(file)) {
@@ -853,28 +899,29 @@ fn load(path: &Path) -> Option<CookieStore> {
 
 /// Replaces `path` through a unique temporary file that is synced before the rename.
 /// Temporary files are readable only by their owner on Unix and are removed on failure.
-fn write_private(path: &Path, body: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, body: &[u8]) -> Result<()> {
     use std::io::Write as _;
 
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).context("cannot create the cookie dir")?;
+    std::fs::create_dir_all(parent).context("cannot create the folder")?;
     let mut temp = tempfile::Builder::new()
-        .prefix(".cookies-")
+        .prefix(".private-")
         .tempfile_in(parent)
-        .context("cannot create a temporary cookie file")?;
-    temp.write_all(body).context("cannot write the cookies")?;
+        .context("cannot create a temporary file")?;
+    temp.write_all(body)
+        .context("cannot write the temporary file")?;
     temp.as_file()
         .sync_all()
-        .context("cannot sync the cookies")?;
+        .context("cannot sync the temporary file")?;
     temp.persist(path)
         .with_context(|| format!("cannot replace {}", path.display()))?;
     #[cfg(unix)]
     std::fs::File::open(parent)
         .and_then(|folder| folder.sync_all())
-        .context("cannot sync the cookie dir")?;
+        .context("cannot sync the folder")?;
     Ok(())
 }
 
@@ -921,5 +968,47 @@ mod tests {
         );
         assert!(auth.starts_with("SAPISIDHASH "));
         assert_eq!(auth.split('_').nth(1).map(str::len), Some(40));
+    }
+
+    #[test]
+    fn a_late_answer_writes_no_cookies_after_a_sign_out() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("cookies.json");
+        let signed_in = |cookies: &str| {
+            let client = YtMusic::with_cookies(cookies).persist_cookies(path.clone());
+            client.authed.unwrap()
+        };
+        let stored = || sapisid(&load(&path).unwrap()).unwrap();
+
+        let old = signed_in("SAPISID=old");
+        old.save();
+        let restored = signed_in("SAPISID=pasted");
+        restored.save();
+        old.save();
+        assert_eq!(stored(), "old");
+
+        std::fs::remove_file(&path).unwrap();
+        old.save();
+        restored.save();
+        assert!(!path.exists());
+
+        signed_in("SAPISID=new").save();
+        old.save();
+        assert_eq!(stored(), "new");
+    }
+
+    #[test]
+    fn the_authorization_goes_to_google_only() {
+        assert!(googles(
+            "https://music.youtube.com/playlist_image_upload/x?upload_id=1"
+        ));
+        for other in [
+            "http://music.youtube.com/x",
+            "https://music.youtube.com.example.org/x",
+            "https://music.youtube.com@example.org/x",
+            "https://notyoutube.com/x",
+        ] {
+            assert!(!googles(other), "{other}");
+        }
     }
 }

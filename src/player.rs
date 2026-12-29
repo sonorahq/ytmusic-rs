@@ -1,9 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 
+use crate::answer;
 use crate::client::{NetworkBlocked, YtMusic};
 use crate::context::{Client, random_string};
 use crate::models::AudioFormat;
@@ -515,15 +516,19 @@ impl YtMusic {
     /// to page and only hold for the visitor the page was served to, so every track reads its own
     /// page, as yt-dlp does, and asks as that visitor.
     async fn embed_page(&self, video_id: &str) -> Result<EmbedPage> {
-        let page = self
+        let mut url = reqwest::Url::parse("https://www.youtube.com/embed?html5=1")?;
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.push(video_id);
+        }
+        let response = self
             .http
-            .get(format!("https://www.youtube.com/embed/{video_id}?html5=1"))
+            .get(url)
             .header("User-Agent", Client::Embedded.user_agent())
             .header("Referer", crate::context::EMBED_URL)
             .send()
             .await
-            .context("cannot reach the embed page")?
-            .text()
+            .context("cannot reach the embed page")?;
+        let page = answer::text(response)
             .await
             .context("cannot read the embed page")?;
         let read = |field: &str| -> Result<String> {
@@ -562,6 +567,10 @@ impl YtMusic {
         let Some(total) = format.content_length else {
             return self.download_serial(format).await;
         };
+        ensure!(
+            total <= MAX_STREAM_BYTES,
+            "the stream is {total} bytes long"
+        );
         let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(PARALLEL));
         let mut tasks = tokio::task::JoinSet::new();
         let mut offset = 0u64;
@@ -618,8 +627,9 @@ async fn range(
     end: u64,
 ) -> Result<Vec<u8>> {
     let response = crate::stream::request(http, url, agent, start, end).await?;
-    let chunk = response.bytes().await.context("cannot read stream chunk")?;
-    Ok(chunk.to_vec())
+    answer::bytes_within(response, CHUNK as usize)
+        .await
+        .context("cannot read stream chunk")
 }
 
 struct Ciphered {
@@ -973,7 +983,7 @@ fn ad_break(response: &Value) -> Duration {
         .chain(slotted)
         .filter_map(|renderer| renderer.get("instreamVideoAdRenderer"))
         .filter_map(ad_length)
-        .sum()
+        .fold(Duration::ZERO, Duration::saturating_add)
 }
 
 /// How long one video ad holds the stream back: until it can be skipped, or its whole length.
@@ -1052,6 +1062,20 @@ mod tests {
                 .unwrap()
                 .itag,
             140
+        );
+    }
+
+    #[test]
+    fn an_ad_break_without_end_does_not_overflow() {
+        let ad = json!({ "adPlacementRenderer": {
+            "config": { "adPlacementConfig": { "kind": "AD_PLACEMENT_KIND_START" } },
+            "renderer": { "instreamVideoAdRenderer": {
+                "playerVars": "length_seconds=18446744073709551615"
+            } }
+        } });
+        assert_eq!(
+            ad_break(&json!({ "adPlacements": [ad, ad] })),
+            Duration::MAX
         );
     }
 }
