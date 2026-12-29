@@ -2,10 +2,11 @@
 //! account's listening history and counts towards its Recap.
 
 use anyhow::{Context as _, Result};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::client::YtMusic;
 use crate::context::{Client, random_string};
+use crate::player::{playability, web_request};
 
 /// Where the web player sends its playback ping. The player answer names `s.youtube.com`, whose
 /// requests the signed-in headers of the YouTube Music page do not match.
@@ -20,19 +21,23 @@ impl YtMusic {
         if !self.is_authenticated() {
             return Ok(());
         }
-        let cpn = random_string(16);
-        let payload = json!({
-            "videoId": video_id,
-            "cpn": cpn,
-            "contentCheckOk": true,
-            "racyCheckOk": true,
-        });
-        let response = self.execute("player", Client::Music, payload).await?;
-        let url = playback_ping(&response, &cpn)
-            .with_context(|| format!("the player names no playback ping for {video_id}"))?;
+        let url = self.play_ping(video_id).await?;
         self.ping(&url).await?;
         log::debug!("history: recorded a play of {video_id}");
         Ok(())
+    }
+
+    /// The ping that records a new playback of `video_id`, from the YouTube Music player. An
+    /// answer without one fails with the player's own reason.
+    async fn play_ping(&self, video_id: &str) -> Result<String> {
+        let cpn = random_string(16);
+        let payload = web_request(video_id, &cpn, self.solver().await?.sts());
+        let response = self.execute("player", Client::Music, payload).await?;
+        playback_ping(&response, &cpn).with_context(|| {
+            let found = playability(&response);
+            let reason = found.reason.unwrap_or(found.status);
+            format!("the player names no playback ping for {video_id} ({reason})")
+        })
     }
 }
 
@@ -55,6 +60,8 @@ fn playback_ping(response: &Value, cpn: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -87,5 +94,15 @@ mod tests {
     #[test]
     fn needs_a_ping() {
         assert!(playback_ping(&json!({}), "nonce").is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "asks the youtube music player for a track"]
+    async fn the_player_names_a_ping() {
+        let url = YtMusic::anonymous()
+            .play_ping("7gOCXYuXgsM")
+            .await
+            .expect("the player names a playback ping");
+        assert!(url.contains("/api/stats/playback?"), "{url}");
     }
 }
