@@ -435,18 +435,7 @@ impl YtMusic {
             solver.id(),
             solver.sts()
         );
-        let mut payload = json!({
-            "videoId": video_id,
-            "contentCheckOk": true,
-            "racyCheckOk": true,
-            "cpn": random_string(16),
-            "playbackContext": {
-                "contentPlaybackContext": {
-                    "html5Preference": "HTML5_PREF_WANTS",
-                    "signatureTimestamp": solver.sts(),
-                }
-            },
-        });
+        let mut payload = web_request(video_id, &random_string(16), solver.sts());
         let mut visitor = None;
         if client == Client::Embedded {
             match self.embed_page(video_id).await {
@@ -617,6 +606,24 @@ impl YtMusic {
         }
         Ok(data)
     }
+}
+
+/// The player request of a client that runs YouTube's player script, for a playback named `cpn`.
+/// `sts` is the script's signature timestamp. YouTube answers a request without one with "The
+/// page needs to be reloaded" and names neither streams nor tracking urls.
+pub(crate) fn web_request(video_id: &str, cpn: &str, sts: u32) -> Value {
+    json!({
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+        "cpn": cpn,
+        "playbackContext": {
+            "contentPlaybackContext": {
+                "html5Preference": "HTML5_PREF_WANTS",
+                "signatureTimestamp": sts,
+            }
+        },
+    })
 }
 
 async fn range(
@@ -865,7 +872,7 @@ fn offered(formats: impl Iterator<Item = (u32, u32)>) -> String {
         .join(" ")
 }
 
-fn playability(response: &Value) -> Playability {
+pub(crate) fn playability(response: &Value) -> Playability {
     let status = response
         .get("playabilityStatus")
         .cloned()
