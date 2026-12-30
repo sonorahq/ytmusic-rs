@@ -91,6 +91,8 @@ impl YtMusic {
         resolved.into_iter().map(|(_, track)| track).collect()
     }
 
+    /// Puts the recording of each music video in its place where the search finds one. The
+    /// recording keeps the date the video was added.
     pub async fn resolve_videos(self: &std::sync::Arc<Self>, tracks: Vec<Track>) -> Vec<Track> {
         use tokio::sync::Semaphore;
         let limit = std::sync::Arc::new(Semaphore::new(RESOLVE_CONCURRENCY));
@@ -105,13 +107,20 @@ impl YtMusic {
                 let Some(video_id) = track.video_id.clone() else {
                     return (index, track);
                 };
-                if let Some(cached) = api.resolve_cache.get(&video_id).await {
-                    return (index, cached.unwrap_or(track));
+                let added_at = track.added_at;
+                let song = match api.resolve_cache.get(&video_id).await {
+                    Some(cached) => cached,
+                    None => {
+                        let _permit = limit.acquire().await;
+                        let resolved = api.resolve_song(&track).await.ok().flatten();
+                        api.resolve_cache.put(video_id, resolved.clone()).await;
+                        resolved
+                    }
+                };
+                match song {
+                    Some(song) => (index, Track { added_at, ..song }),
+                    None => (index, track),
                 }
-                let _permit = limit.acquire().await;
-                let resolved = api.resolve_song(&track).await.ok().flatten();
-                api.resolve_cache.put(video_id, resolved.clone()).await;
-                (index, resolved.unwrap_or(track))
             });
         }
         let mut resolved: Vec<(usize, Track)> = Vec::new();

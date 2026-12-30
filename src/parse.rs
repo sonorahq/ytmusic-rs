@@ -9,6 +9,9 @@ const GREY_OUT: &str = "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT";
 const ALBUM_PAGE: &str = "MUSIC_PAGE_TYPE_ALBUM";
 const PLAYLIST_PAGE: &str = "MUSIC_PAGE_TYPE_PLAYLIST";
 const CHANNEL_PAGE: &str = "MUSIC_PAGE_TYPE_USER_CHANNEL";
+/// The unix seconds a playlist row can have been added at, from the opening of YouTube in 2005 to
+/// the year 2100.
+const ADDED_DATES: std::ops::Range<i64> = 1_108_339_200..4_102_444_800;
 
 pub fn thumbnails(node: &Value) -> Vec<Thumbnail> {
     let mut found = Vec::new();
@@ -173,9 +176,20 @@ pub fn list_item_track(item: &Value) -> Option<Track> {
         set_video_id: renderer
             .str_at(&["playlistItemData", "playlistSetVideoId"])
             .map(str::to_string),
+        added_at: added_at(renderer),
         liked: None,
         views: None,
     })
+}
+
+/// When a playlist row was added, in unix seconds. YouTube names the field after the vote sort,
+/// yet its Newest first and Oldest first orders follow it to the second. A number that cannot be a
+/// date since YouTube opened counts as none.
+fn added_at(renderer: &Value) -> Option<i64> {
+    renderer
+        .at(&["playlistItemData", "voteSortValue"])
+        .and_then(Value::as_i64)
+        .filter(|seconds| ADDED_DATES.contains(seconds))
 }
 
 fn track_kind(first_column: &Value, has_album: bool) -> TrackKind {
@@ -231,6 +245,7 @@ pub fn panel_track(item: &Value) -> Option<Track> {
         explicit: explicit(renderer),
         kind: panel_kind(renderer),
         set_video_id: renderer.str_at(&["playlistSetVideoId"]).map(str::to_string),
+        added_at: None,
         liked: None,
         views: None,
     })
@@ -282,6 +297,7 @@ pub fn two_row_video(item: &Value) -> Option<Track> {
         available: !unavailable,
         kind: TrackKind::Video,
         set_video_id: None,
+        added_at: None,
         liked: None,
         views,
     })
@@ -714,6 +730,23 @@ mod tests {
             stacked_author(&service),
             Some(("YouTube Music".to_string(), None))
         );
+    }
+
+    #[test]
+    fn a_playlist_row_tells_when_it_was_added() {
+        let row = |value: Value| {
+            list_item_track(&json!({
+                "playlistItemData": { "videoId": "song", "voteSortValue": value },
+                "flexColumns": [{ "musicResponsiveListItemFlexColumnRenderer": {
+                    "text": { "runs": [{ "text": "Song" }] }
+                } }]
+            }))
+            .unwrap()
+            .added_at
+        };
+        assert_eq!(row(json!(1_760_051_523)), Some(1_760_051_523));
+        assert_eq!(row(json!(3)), None);
+        assert_eq!(row(Value::Null), None);
     }
 
     #[test]
