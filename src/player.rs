@@ -332,8 +332,13 @@ impl YtMusic {
             Ok(checked) => checked,
             Err(elapsed) => Err(anyhow::Error::new(elapsed)),
         };
-        let (url, _) =
+        let (url, first) =
             checked.with_context(|| format!("itag {} is not being served", format.itag))?;
+        ensure!(
+            !first.is_empty(),
+            "itag {} is served without a byte",
+            format.itag
+        );
         Ok(AudioFormat { url, ..format })
     }
 

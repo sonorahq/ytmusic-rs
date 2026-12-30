@@ -481,6 +481,8 @@ mod tests {
         Refusing,
         /// Answers that the body follows and closes before all of it has.
         Broken,
+        /// Answers that the body follows and that it is empty.
+        Empty,
         Late(Duration),
     }
 
@@ -507,6 +509,7 @@ mod tests {
                     let head = String::from_utf8_lossy(&head[..read]).into_owned();
                     let mut status = "206 Partial Content";
                     let mut body = "abcd";
+                    let mut length = body.len();
                     let at_spare = head.contains(SPARE);
                     match at_spare {
                         true => count.spare.fetch_add(1, Ordering::SeqCst),
@@ -515,12 +518,13 @@ mod tests {
                     match (at_spare, near) {
                         (true, _) => {}
                         (false, Near::Broken) => body = "ab",
+                        (false, Near::Empty) => (body, length) = ("", 0),
                         (false, Near::Silent) => std::future::pending().await,
                         (false, Near::Refusing) => status = "403 Forbidden",
                         (false, Near::Late(wait)) => tokio::time::sleep(wait).await,
                     }
                     let answer = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{body}"
+                        "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
                     );
                     socket.write_all(answer.as_bytes()).await.ok();
                 });
@@ -606,6 +610,7 @@ mod tests {
         let broken = format!("{:#}", checked(Near::Broken).await.unwrap_err());
         assert!(broken.contains("cannot read"), "{broken}");
         assert!(!broken.contains("SECRET"), "{broken}");
+        assert!(checked(Near::Empty).await.is_err());
         assert!(checked(Near::Refusing).await.unwrap_err().is::<Refused>());
     }
 
