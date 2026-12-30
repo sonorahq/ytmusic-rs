@@ -53,6 +53,9 @@ const SAPISID: [&str; 2] = ["SAPISID", "__Secure-3PAPISID"];
 /// it lives on `accounts.youtube.com`, so the request carries that origin.
 const ROTATE_URL: &str = "https://accounts.youtube.com/RotateCookies";
 const ROTATE_ORIGIN: &str = "https://accounts.youtube.com";
+/// The cookies a rotation renews the session with. Google answers 200 without them when the
+/// session has ended or is bound to the browser it was signed in with.
+const TIMESTAMPS: [&str; 2] = ["__Secure-1PSIDTS=", "__Secure-3PSIDTS="];
 /// The fixed body the rotation frame sends.
 const ROTATE_BODY: &str = r#"[000,"-0000000000000000000"]"#;
 /// What Google's "Sorry..." page carries in place of an API answer. It is the 403 that refuses
@@ -491,8 +494,16 @@ impl YtMusic {
             .await
             .context("cannot reach the cookie rotation endpoint")?;
         let status = response.status();
-        let rotated = response.headers().get_all(SET_COOKIE).iter().count();
-        log::debug!("ytmusic: RotateCookies: {status}, {rotated} cookies set");
+        let set = response.headers().get_all(SET_COOKIE);
+        let rotated = set.iter().count();
+        let renewed = set.iter().any(|cookie| {
+            TIMESTAMPS
+                .iter()
+                .any(|name| cookie.as_bytes().starts_with(name.as_bytes()))
+        });
+        log::debug!(
+            "ytmusic: RotateCookies: {status}, {rotated} cookies set, session renewed: {renewed}"
+        );
         if rotated > 0 {
             authed.save();
         }
@@ -712,6 +723,7 @@ async fn fetch_data_sync_id(api: &YtMusic) -> Result<String> {
         .send()
         .await
         .context("cannot reach the home page")?;
+    authed.save();
     let body = answer::text(response)
         .await
         .context("cannot read the home page")?;
@@ -733,6 +745,9 @@ async fn fetch_content_bound(api: &YtMusic) -> Result<bool> {
         .send()
         .await
         .context("cannot reach the music page")?;
+    if let Some(authed) = &api.authed {
+        authed.save();
+    }
     let body = answer::text(response)
         .await
         .context("cannot read the music page")?;
