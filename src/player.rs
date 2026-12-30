@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 
+use crate::answer;
 use crate::client::{NetworkBlocked, YtMusic};
 use crate::context::{Client, random_string};
 use crate::models::AudioFormat;
@@ -441,18 +442,7 @@ impl YtMusic {
             solver.id(),
             solver.sts()
         );
-        let mut payload = json!({
-            "videoId": video_id,
-            "contentCheckOk": true,
-            "racyCheckOk": true,
-            "cpn": random_string(16),
-            "playbackContext": {
-                "contentPlaybackContext": {
-                    "html5Preference": "HTML5_PREF_WANTS",
-                    "signatureTimestamp": solver.sts(),
-                }
-            },
-        });
+        let mut payload = web_request(video_id, &random_string(16), solver.sts());
         let mut visitor = None;
         if client == Client::Embedded {
             match answered(client, self.embed_page(video_id)).await {
@@ -521,15 +511,19 @@ impl YtMusic {
     /// to page and only hold for the visitor the page was served to, so every track reads its own
     /// page, as yt-dlp does, and asks as that visitor.
     async fn embed_page(&self, video_id: &str) -> Result<EmbedPage> {
-        let page = self
+        let mut url = reqwest::Url::parse("https://www.youtube.com/embed?html5=1")?;
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.push(video_id);
+        }
+        let response = self
             .http
-            .get(format!("https://www.youtube.com/embed/{video_id}?html5=1"))
+            .get(url)
             .header("User-Agent", Client::Embedded.user_agent())
             .header("Referer", crate::context::EMBED_URL)
             .send()
             .await
-            .context("cannot reach the embed page")?
-            .text()
+            .context("cannot reach the embed page")?;
+        let page = answer::text(response)
             .await
             .context("cannot read the embed page")?;
         let read = |field: &str| -> Result<String> {
@@ -571,6 +565,10 @@ impl YtMusic {
         let Some(total) = format.content_length else {
             return self.download_serial(format).await;
         };
+        ensure!(
+            total <= MAX_STREAM_BYTES,
+            "the stream is {total} bytes long"
+        );
         let limit = Arc::new(tokio::sync::Semaphore::new(PARALLEL));
         // Every range asks the host that served the last one.
         let serving = Arc::new(Mutex::new(format.url.clone()));
@@ -634,6 +632,24 @@ impl YtMusic {
     }
 }
 
+/// The player request of a client that runs YouTube's player script, for a playback named `cpn`.
+/// `sts` is the script's signature timestamp. YouTube answers a request without one with "The
+/// page needs to be reloaded" and names neither streams nor tracking urls.
+pub(crate) fn web_request(video_id: &str, cpn: &str, sts: u32) -> Value {
+    json!({
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+        "cpn": cpn,
+        "playbackContext": {
+            "contentPlaybackContext": {
+                "html5Preference": "HTML5_PREF_WANTS",
+                "signatureTimestamp": sts,
+            }
+        },
+    })
+}
+
 /// What `client` answers, or an error once it has taken longer than [`ANSWER`].
 async fn answered<T>(client: Client, asked: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(ANSWER, asked)
@@ -650,12 +666,10 @@ async fn range(
     end: u64,
 ) -> Result<(String, Vec<u8>)> {
     let (served, response) = crate::stream::request(http, url, agent, start, end).await?;
-    let chunk = response
-        .bytes()
+    let chunk = answer::bytes_within(response, CHUNK as usize)
         .await
-        .map_err(reqwest::Error::without_url)
         .context("cannot read stream chunk")?;
-    Ok((served, chunk.to_vec()))
+    Ok((served, chunk))
 }
 
 struct Ciphered {
@@ -892,7 +906,7 @@ fn offered(formats: impl Iterator<Item = (u32, u32)>) -> String {
         .join(" ")
 }
 
-fn playability(response: &Value) -> Playability {
+pub(crate) fn playability(response: &Value) -> Playability {
     let status = response
         .get("playabilityStatus")
         .cloned()
@@ -1010,7 +1024,7 @@ fn ad_break(response: &Value) -> Duration {
         .chain(slotted)
         .filter_map(|renderer| renderer.get("instreamVideoAdRenderer"))
         .filter_map(ad_length)
-        .sum()
+        .fold(Duration::ZERO, Duration::saturating_add)
 }
 
 /// How long one video ad holds the stream back: until it can be skipped, or its whole length.
@@ -1089,6 +1103,20 @@ mod tests {
                 .unwrap()
                 .itag,
             140
+        );
+    }
+
+    #[test]
+    fn an_ad_break_without_end_does_not_overflow() {
+        let ad = json!({ "adPlacementRenderer": {
+            "config": { "adPlacementConfig": { "kind": "AD_PLACEMENT_KIND_START" } },
+            "renderer": { "instreamVideoAdRenderer": {
+                "playerVars": "length_seconds=18446744073709551615"
+            } }
+        } });
+        assert_eq!(
+            ad_break(&json!({ "adPlacements": [ad, ad] })),
+            Duration::MAX
         );
     }
 }

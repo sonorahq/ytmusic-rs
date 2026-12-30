@@ -171,9 +171,12 @@ impl AudioStream {
                 }
                 Ok(Ok(None)) => {
                     self.response = None;
-                    // Without a length, a range that ended early is the end of the file.
-                    if self.locator.total.is_none() && self.offset <= self.end {
-                        return Ok(None);
+                    if self.offset <= self.end {
+                        // Without a length, a range that ended early is the end of the file.
+                        if self.locator.total.is_none() {
+                            return Ok(None);
+                        }
+                        self.retry(anyhow::anyhow!("the range ended early"))?;
                     }
                 }
                 Ok(Err(error)) => self.retry(anyhow::Error::new(error.without_url()))?,
@@ -657,6 +660,49 @@ mod tests {
         assert!(told.contains("cannot connect to"), "{told}");
         assert!(
             !told.contains("SECRET") && !told.contains("videoplayback"),
+            "{told}"
+        );
+    }
+
+    /// A stream over one local host that gives every request the same `answer`.
+    async fn answering(answer: &'static str) -> Result<AudioStream> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 4096]).await;
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        let format = AudioFormat {
+            content_length: Some(8),
+            ..format(format!(
+                "http://127.0.0.1:{port}/videoplayback?ip=203.0.113.7"
+            ))
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        AudioStream::open(http, &format).await
+    }
+
+    #[tokio::test]
+    async fn a_host_that_sends_nothing_ends_the_stream() {
+        let empty =
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let mut stream = answering(empty).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.chunk()).await;
+        assert!(read.expect("the stream gives up").is_err());
+    }
+
+    #[tokio::test]
+    async fn errors_leave_the_signed_url_out() {
+        let broken =
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcd";
+        let mut stream = answering(broken).await.unwrap();
+        assert_eq!(stream.chunk().await.unwrap().as_deref(), Some(&b"abcd"[..]));
+        let unanswered = answering("").await.err().expect("no answer is an error");
+        let told = format!("{unanswered:#}");
+        assert!(
+            told.contains("cannot get an answer from") && !told.contains("203.0.113.7"),
             "{told}"
         );
     }
