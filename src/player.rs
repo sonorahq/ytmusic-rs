@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -11,7 +11,7 @@ use crate::models::AudioFormat;
 use crate::stream::AudioStream;
 
 const CHUNK: u64 = 1024 * 1024;
-const PARALLEL: usize = 4;
+pub(crate) const PARALLEL: usize = 4;
 const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +46,11 @@ const STAND_INS: [Client; 2] = [Client::IosProducer, Client::TvSamsung];
 /// The longest a client's stream may make a track wait for the ads before the video. A longer
 /// break goes to the next client instead.
 const AD_LIMIT: Duration = Duration::from_secs(8);
+
+/// How long a client may take to answer when a stream is picked, and a checked stream to hand
+/// over its first byte, before the next client is asked. Without a limit one silent request
+/// would use up all the time a track has to start.
+const ANSWER: Duration = Duration::from_secs(8);
 
 /// What an embed page hands its player: the host flags and the visitor they were issued to.
 struct EmbedPage {
@@ -124,11 +129,9 @@ impl YtMusic {
                 .tokenless_audio(video_id, client, Choice::Within(None))
                 .await;
             match found {
-                Ok(format) => match self.serves(&format).await {
-                    true => return Ok(format),
-                    false => {
-                        refusals.push(format!("the stream host refused the {} url", client.name()))
-                    }
+                Ok(format) => match self.served(format).await {
+                    Ok(format) => return Ok(format),
+                    Err(error) => refusals.push(format!("{}: {error:#}", client.name())),
                 },
                 Err(error) => {
                     blocked |= error.is::<NetworkBlocked>();
@@ -273,7 +276,8 @@ impl YtMusic {
     /// plays. Any other stream was most likely refused for its cold start token, so it waits for
     /// a minted token and asks the signed-in client. It fails when no token arrives in time or
     /// the player no longer offers that itag, since a different file cannot carry on from the
-    /// same byte.
+    /// same byte. Whichever client it comes from, the url has been checked and points at the host
+    /// that served it.
     pub(crate) async fn renewed_audio(
         &self,
         video_id: &str,
@@ -282,18 +286,22 @@ impl YtMusic {
     ) -> Result<AudioFormat> {
         match from {
             Client::TvSamsung | Client::IosProducer | Client::Embedded => {
-                return self
+                let format = self
                     .tokenless_audio(video_id, from, Choice::Itag(itag))
-                    .await;
+                    .await?;
+                return self.served(format).await;
             }
             Client::VisionOs => {
                 for stand_in in STAND_INS {
-                    match self
+                    let found = self
                         .tokenless_audio(video_id, stand_in, Choice::Itag(itag))
-                        .await
-                    {
-                        Ok(format) if self.serves(&format).await => return Ok(format),
-                        Ok(_) => {}
+                        .await;
+                    let checked = match found {
+                        Ok(format) => self.served(format).await,
+                        Err(error) => Err(error),
+                    };
+                    match checked {
+                        Ok(format) => return Ok(format),
                         Err(error) => log::debug!(
                             "player: {} has no fresh url for {video_id} ({error:#})",
                             stand_in.name()
@@ -313,21 +321,25 @@ impl YtMusic {
             .await
             .context("no proof-of-origin token was minted in time")?;
         let (chosen, solver) = self.signed_streams(video_id, Choice::Itag(itag)).await?;
-        signed(chosen, &solver, &token).await
+        self.served(signed(chosen, &solver, &token).await?).await
     }
 
-    /// Whether the stream host will serve this url, asked with the smallest range there is.
-    async fn serves(&self, format: &AudioFormat) -> bool {
-        match range(&self.http, &format.url, format.user_agent, 0, 0).await {
-            Ok(_) => true,
-            Err(error) => {
-                log::debug!(
-                    "player: itag {} is not being served: {error:#}",
-                    format.itag
-                );
-                false
-            }
-        }
+    /// `format` with its url at the host that serves it, once the smallest range there is has
+    /// arrived from there. Headers alone do not count, since a host can break off after them.
+    pub(crate) async fn served(&self, format: AudioFormat) -> Result<AudioFormat> {
+        let first = range(&self.http, &format.url, format.user_agent, 0, 0);
+        let checked = match tokio::time::timeout(ANSWER, first).await {
+            Ok(checked) => checked,
+            Err(elapsed) => Err(anyhow::Error::new(elapsed)),
+        };
+        let (url, first) =
+            checked.with_context(|| format!("itag {} is not being served", format.itag))?;
+        ensure!(
+            !first.is_empty(),
+            "itag {} is served without a byte",
+            format.itag
+        );
+        Ok(AudioFormat { url, ..format })
     }
 
     pub async fn load_audio(&self, video_id: &str) -> Result<(AudioFormat, Vec<u8>)> {
@@ -438,7 +450,7 @@ impl YtMusic {
         let mut payload = web_request(video_id, &random_string(16), solver.sts());
         let mut visitor = None;
         if client == Client::Embedded {
-            match self.embed_page(video_id).await {
+            match answered(client, self.embed_page(video_id)).await {
                 Ok(page) => {
                     payload["playbackContext"]["contentPlaybackContext"]["encryptedHostFlags"] =
                         json!(page.flags);
@@ -448,9 +460,8 @@ impl YtMusic {
             }
         }
         let signed_in = client == Client::Music;
-        let response = self
-            .execute_visiting("player", client, payload, signed_in, visitor.as_deref())
-            .await?;
+        let asked = self.execute_visiting("player", client, payload, signed_in, visitor.as_deref());
+        let response = answered(client, asked).await?;
         let audio: Vec<Ciphered> = playable(&response, video_id)?
             .iter()
             .filter_map(ciphered)
@@ -548,8 +559,11 @@ impl YtMusic {
                 "contentPlaybackContext": { "html5Preference": "HTML5_PREF_WANTS" }
             },
         });
-        self.execute_visiting("player", client, payload, false, guest)
-            .await
+        answered(
+            client,
+            self.execute_visiting("player", client, payload, false, guest),
+        )
+        .await
     }
 
     pub async fn download(&self, format: &AudioFormat) -> Result<Vec<u8>> {
@@ -560,20 +574,33 @@ impl YtMusic {
             total <= MAX_STREAM_BYTES,
             "the stream is {total} bytes long"
         );
-        let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(PARALLEL));
+        let limit = Arc::new(tokio::sync::Semaphore::new(PARALLEL));
+        // Every range asks the host that served the last one.
+        let serving = Arc::new(Mutex::new(format.url.clone()));
         let mut tasks = tokio::task::JoinSet::new();
         let mut offset = 0u64;
         let mut index = 0usize;
         while offset < total {
             let end = (offset + CHUNK - 1).min(total - 1);
             let http = self.http.clone();
-            let url = format.url.clone();
+            let serving = serving.clone();
             let agent = format.user_agent;
             let limit = limit.clone();
             let start = offset;
             tasks.spawn(async move {
                 let _permit = limit.acquire().await;
-                (index, range(&http, &url, agent, start, end).await)
+                let url = serving
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let chunk = range(&http, &url, agent, start, end).await;
+                let chunk = chunk.map(|(served, chunk)| {
+                    if served != url {
+                        *serving.lock().unwrap_or_else(PoisonError::into_inner) = served;
+                    }
+                    chunk
+                });
+                (index, chunk)
             });
             offset = end + 1;
             index += 1;
@@ -593,10 +620,12 @@ impl YtMusic {
 
     async fn download_serial(&self, format: &AudioFormat) -> Result<Vec<u8>> {
         let mut data = Vec::with_capacity((CHUNK * 2) as usize);
+        let mut url = format.url.clone();
         let mut offset = 0u64;
         while offset < MAX_STREAM_BYTES {
             let end = offset + CHUNK - 1;
-            let chunk = range(&self.http, &format.url, format.user_agent, offset, end).await?;
+            let (served, chunk) = range(&self.http, &url, format.user_agent, offset, end).await?;
+            url = served;
             let short = (chunk.len() as u64) < CHUNK;
             offset += chunk.len() as u64;
             data.extend_from_slice(&chunk);
@@ -626,17 +655,26 @@ pub(crate) fn web_request(video_id: &str, cpn: &str, sts: u32) -> Value {
     })
 }
 
+/// What `client` answers, or an error once it has taken longer than [`ANSWER`].
+async fn answered<T>(client: Client, asked: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(ANSWER, asked)
+        .await
+        .with_context(|| format!("{} did not answer in {ANSWER:?}", client.name()))?
+}
+
+/// The bytes of one range and the url that served them, which the next range is best asked of.
 async fn range(
     http: &reqwest::Client,
     url: &str,
     agent: &'static str,
     start: u64,
     end: u64,
-) -> Result<Vec<u8>> {
-    let response = crate::stream::request(http, url, agent, start, end).await?;
-    answer::bytes_within(response, CHUNK as usize)
+) -> Result<(String, Vec<u8>)> {
+    let (served, response) = crate::stream::request(http, url, agent, start, end).await?;
+    let chunk = answer::bytes_within(response, CHUNK as usize)
         .await
-        .context("cannot read stream chunk")
+        .context("cannot read stream chunk")?;
+    Ok((served, chunk))
 }
 
 struct Ciphered {
@@ -768,7 +806,8 @@ fn with_pot(url: &str, token: &str) -> String {
     parsed.to_string()
 }
 
-fn param(url: &reqwest::Url, key: &str) -> Option<String> {
+/// The value of the query parameter `key` of `url`, decoded.
+pub(crate) fn param(url: &reqwest::Url, key: &str) -> Option<String> {
     url.query_pairs()
         .find(|(name, _)| name == key)
         .map(|(_, value)| value.into_owned())

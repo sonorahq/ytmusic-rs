@@ -40,6 +40,9 @@ const SOLVER_WAIT: Duration = Duration::from_secs(3);
 /// network included. A start of the solver runs on its own and holds up every later one, so a
 /// request in it must not wait forever.
 const SILENCE: Duration = Duration::from_secs(60);
+/// How long a guest or stream request may take to connect. It is shorter than the wait for an
+/// answer, so a host out of reach reads as that in the log and not as a slow one.
+const CONNECT: Duration = Duration::from_secs(5);
 /// The url a pasted cookie is stored against. A `youtube.com` domain cookie stored here
 /// also matches `www.youtube.com`.
 const COOKIE_ORIGIN: &str = "https://music.youtube.com/";
@@ -178,7 +181,10 @@ impl YtMusic {
 
     pub fn anonymous() -> Self {
         Self {
-            http: builder().build().expect("reqwest client"),
+            http: builder()
+                .connect_timeout(CONNECT)
+                .build()
+                .expect("reqwest client"),
             visitor: RwLock::new(None),
             solver: Arc::new(RwLock::new(Deobf::Idle)),
             player_cache: None,
