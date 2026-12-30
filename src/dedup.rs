@@ -65,6 +65,8 @@ const NOISE: &[&str] = &[
     "mv",
 ];
 
+/// Lists each song once, preferring its recording over a music video of it. The one kept takes the
+/// latest date any of them was added.
 pub fn collapse(tracks: Vec<Track>) -> Vec<Track> {
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut order: Vec<String> = Vec::new();
@@ -82,9 +84,12 @@ pub fn collapse(tracks: Vec<Track>) -> Vec<Track> {
                 best.insert(key, track);
             }
             Some(existing) => {
-                if prefers(&track, existing) {
-                    best.insert(key, track);
-                }
+                let added_at = existing.added_at.max(track.added_at);
+                let kept = match prefers(&track, existing) {
+                    true => track,
+                    false => existing.clone(),
+                };
+                best.insert(key, Track { added_at, ..kept });
             }
         }
     }
@@ -223,6 +228,22 @@ mod tests {
         let collapsed = collapse(vec![video, song.clone()]);
         assert_eq!(collapsed.len(), 1);
         assert_eq!(collapsed[0].video_id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_collapsed_song_keeps_the_latest_date() {
+        let dated = |id: &str, kind, added_at| Track {
+            added_at: Some(added_at),
+            ..track(id, "Get Lucky", "Daft Punk", kind, kind == TrackKind::Song)
+        };
+        let song = dated("a", TrackKind::Song, 1_500_000_000);
+        let video = dated("b", TrackKind::Video, 1_700_000_000);
+        for list in [vec![song.clone(), video.clone()], vec![video, song]] {
+            let collapsed = collapse(list);
+            assert_eq!(collapsed.len(), 1);
+            assert_eq!(collapsed[0].video_id.as_deref(), Some("a"));
+            assert_eq!(collapsed[0].added_at, Some(1_700_000_000));
+        }
     }
 
     #[test]

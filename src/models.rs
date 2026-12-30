@@ -42,6 +42,10 @@ pub struct Track {
     pub available: bool,
     pub kind: TrackKind,
     pub set_video_id: Option<String>,
+    /// When the track went into the playlist it was read from, in unix seconds. On Liked Music
+    /// that is the time of the like.
+    #[serde(default)]
+    pub added_at: Option<i64>,
     pub liked: Option<bool>,
     pub views: Option<String>,
 }
